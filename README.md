@@ -1,4 +1,8 @@
-# doca
+<p align="center">
+  <img src="assets/doca.png" width="96" alt="doca">
+</p>
+
+<h1 align="center">doca</h1>
 
 Gerenciador de containers Docker para Windows, leve e rápido. Escrito em Rust com [gpui](https://crates.io/crates/gpui) (a interface gráfica do editor Zed), sem Electron e sem navegador embutido, para usar bem menos memória que o Docker Desktop.
 
