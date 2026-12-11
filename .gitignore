@@ -1,0 +1,4 @@
+/target
+# ferramentas do assistente, nao fazem parte do app
+/.agents
+/skills-lock.json
