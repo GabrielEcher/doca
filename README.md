@@ -84,4 +84,6 @@ Ideias principais para quem vai mexer:
 
 ## Licenças
 
+O doca é distribuído sob a licença MIT (ver `LICENSE`).
+
 A fonte [Inter](https://rsms.me/inter/) é distribuída sob a SIL Open Font License (ver `assets/Inter-LICENSE`).
