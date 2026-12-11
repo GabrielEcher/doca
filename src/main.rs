@@ -1,4 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! doca: gerenciador de containers Docker para Windows (Rust + gpui).
+//!
+//! Como o código se divide:
+//! - `main.rs`: a janela (`Doca`) e todas as telas: containers, imagens, volumes e o painel de logs/detalhes.
+//! - `docker.rs`: tudo que fala com o Docker (listar, logs, eventos, baixar imagem, iniciar/parar o engine).
+//! - `ui.rs`: cores, ícones e peças visuais reutilizáveis (botões, etiquetas, cartões).
+//! - `text_field.rs`: o campo de texto (busca e "baixar imagem").
+//! - `tray.rs`: o ícone na bandeja do Windows.
+//! - `update.rs`: o aviso de nova versão (consulta as releases do GitHub).
 
 mod docker;
 mod text_field;
@@ -26,16 +35,18 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use text_field::{Submit, TextField};
 use ui::*;
 
+/// Máximo de linhas de log mantidas na memória; as mais antigas são descartadas.
 const MAX_LOG_LINES: usize = 5000;
-/// Client timeout for stop/restart: a container's stop grace period can exceed bollard's 120 s default.
+/// Timeout do cliente para parar/reiniciar: o prazo de parada graciosa de um container pode passar dos 120 s padrão do bollard.
 const SLOW: Duration = Duration::from_secs(600);
-/// State changes arrive through Docker events; this poll only refreshes CPU/memory.
+/// As mudanças de estado chegam pelos eventos do Docker; esta consulta periódica só atualiza CPU/memória.
 const STATS_EVERY: Duration = Duration::from_secs(3);
-/// Samples kept per container for the charts (120 × 3 s = 6 min).
+/// Amostras guardadas por container para os gráficos (120 × 3 s = 6 min).
 const HISTORY_LEN: usize = 120;
-/// How long the "starting Docker" notice stays up before falling back to the offline error.
+/// Quanto tempo o aviso "Iniciando o Docker" fica na tela antes de cair no erro de offline.
 const ENGINE_START_GRACE: Duration = Duration::from_secs(180);
 
+/// Abas da barra lateral.
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Containers,
@@ -43,6 +54,7 @@ enum Tab {
     Volumes,
 }
 
+/// Filtro da lista de containers (Todos / Rodando / Parados).
 #[derive(Clone, Copy, PartialEq)]
 enum Filter {
     All,
@@ -50,49 +62,53 @@ enum Filter {
     Stopped,
 }
 
+/// Abas do painel inferior de um container.
 #[derive(Clone, Copy, PartialEq)]
 enum PanelTab {
     Logs,
     Details,
 }
 
+/// Download de imagem em andamento (vira a barra de progresso da aba Imagens).
 struct Pull {
     image: String,
     fraction: f32,
     text: String,
 }
 
+/// Estado da janela inteira. Toda vez que algo aqui muda e chamamos `cx.notify()`, o gpui
+/// refaz o desenho chamando `render`. Os campos são tudo o que a tela precisa lembrar.
 struct Doca {
     tab: Tab,
     snap: Snapshot,
     loaded: bool,
     offline: Option<String>,
-    /// When doca asked Docker Desktop to start (cleared once the engine answers).
+    /// Quando o doca pediu ao Docker Desktop para iniciar (limpo assim que o engine responde).
     engine_starting: Option<Instant>,
-    /// Docker is started automatically only once per session; after that it's the button.
+    /// O Docker é iniciado automaticamente só uma vez por sessão; depois disso, só pelo botão.
     engine_autostarted: bool,
-    /// `docker desktop stop` is running.
+    /// `docker desktop stop` está rodando.
     stopping: bool,
-    /// A newer doca release, found at startup.
+    /// Uma release mais nova do doca, encontrada ao abrir.
     update: Option<update::Update>,
     error: Option<String>,
-    /// Keys of items with an action in flight.
+    /// Chaves dos itens com uma ação em andamento.
     busy: HashSet<String>,
-    /// Key of the item whose "Remover" was clicked once and awaits confirmation.
+    /// Chave do item cujo "Remover" foi clicado uma vez e aguarda confirmação.
     confirm: Option<String>,
     filter: Filter,
-    /// Container whose "⋯" menu is open.
+    /// Container cujo menu "⋯" está aberto.
     menu: Option<String>,
     search: Entity<TextField>,
-    /// Compose projects the user collapsed.
+    /// Projetos compose que o usuário recolheu.
     collapsed: HashSet<String>,
 
-    /// Container (id, name) shown in the bottom panel.
+    /// Container (id, nome) mostrado no painel inferior.
     panel: Option<(String, String)>,
     panel_tab: PanelTab,
     logs: Vec<SharedString>,
     log_scroll: UniformListScrollHandle,
-    /// False once the log stream ended (container stopped); reopened when it runs again.
+    /// Falso quando o stream de logs terminou (container parado); reaberto quando ele volta a rodar.
     logs_live: bool,
     _logs_task: Option<Task<()>>,
     details: Option<Result<docker::Details, String>>,
@@ -102,18 +118,18 @@ struct Doca {
     pulling: Option<Pull>,
     _pull_task: Option<Task<()>>,
 
-    /// Recent (cpu %, memory bytes) samples per container id, for the charts.
+    /// Amostras recentes (cpu %, bytes de memória) por id de container, para os gráficos.
     history: HashMap<String, VecDeque<(f32, u64)>>,
     last_sample: Instant,
 
-    /// Refresh generations: a slow, older snapshot never overwrites a newer one.
+    /// Gerações de atualização: um snapshot lento e antigo nunca sobrescreve um mais novo.
     req: u64,
     shown: u64,
     _poll: Task<()>,
     _events: Task<()>,
 }
 
-/// Fetches everything from Docker and stores it. Returns false once the view is gone.
+/// Busca tudo no Docker e guarda. Devolve false quando a tela já não existe.
 async fn reload(this: &WeakEntity<Doca>, cx: &mut AsyncApp) -> bool {
     let Ok(generation) = this.update(cx, |this, _| {
         this.req += 1;
@@ -134,7 +150,7 @@ async fn reload(this: &WeakEntity<Doca>, cx: &mut AsyncApp) -> bool {
                 this.engine_starting = None;
                 this.record_history();
                 this.follow_restarts(cx);
-                // Keeps health/state current; skipped when follow_restarts just closed the panel.
+                // Mantém saúde/estado em dia; pulado quando follow_restarts acabou de fechar o painel.
                 if this.panel.is_some() && this.panel_tab == PanelTab::Details {
                     this.load_details(cx);
                 }
@@ -154,6 +170,8 @@ async fn reload(this: &WeakEntity<Doca>, cx: &mut AsyncApp) -> bool {
 }
 
 impl Doca {
+    /// Cria o estado inicial e dispara as tarefas de segundo plano: uma atualiza a lista a cada
+    /// `STATS_EVERY` (CPU/memória), outra escuta os eventos do Docker (iniciar, parar, crash).
     fn new(cx: &mut Context<Self>) -> Self {
         let poll = cx.spawn(async move |this, cx| {
             while reload(&this, cx).await {
@@ -163,7 +181,7 @@ impl Doca {
         let events = cx.spawn(async move |this, cx| {
             let mut rx = docker::events();
             while let Some(first) = rx.recv().await {
-                // Coalesce a burst (compose up/down emits dozens of events) into one refresh.
+                // Junta uma rajada (compose up/down emite dezenas de eventos) em uma só atualização.
                 cx.background_executor().timer(Duration::from_millis(300)).await;
                 let mut batch = vec![first];
                 while let Ok(ev) = rx.try_recv() {
@@ -235,7 +253,7 @@ impl Doca {
         }
     }
 
-    /// Appends one CPU/memory sample per running container (at most one per poll period).
+    /// Acrescenta uma amostra de CPU/memória por container rodando (no máximo uma por período de consulta).
     fn record_history(&mut self) {
         if self.last_sample.elapsed() < STATS_EVERY - Duration::from_millis(500) {
             return;
@@ -253,6 +271,7 @@ impl Doca {
         }
     }
 
+    /// Pede ao Docker Desktop para iniciar e mostra "Iniciando o Docker…" até ele responder.
     fn start_engine(&mut self, cx: &mut Context<Self>) {
         self.engine_starting = Some(Instant::now());
         cx.notify();
@@ -268,10 +287,11 @@ impl Doca {
         .detach();
     }
 
+    /// Para o Docker Desktop (e com ele todos os containers). Depois disso o doca não religa o Docker sozinho.
     fn stop_engine(&mut self, cx: &mut Context<Self>) {
         self.confirm = None;
         self.stopping = true;
-        // Docker is off on purpose now: don't let the offline check start it again.
+        // O Docker está desligado de propósito agora: não deixe a checagem de offline iniciá-lo de novo.
         self.engine_autostarted = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -288,18 +308,19 @@ impl Doca {
         .detach();
     }
 
+    /// Verdadeiro enquanto esperamos o Docker subir (até `ENGINE_START_GRACE`); depois mostramos o erro de offline.
     fn engine_is_starting(&self) -> bool {
         self.offline.is_some() && self.engine_starting.is_some_and(|t| t.elapsed() < ENGINE_START_GRACE)
     }
 
-    /// Runs a Docker action for `key`, shows its error if any, then refreshes.
+    /// Executa uma ação do Docker para `key`, mostra o erro se houver e depois atualiza.
     fn act(&mut self, key: String, job: impl Future<Output = Result<(), String>> + 'static, cx: &mut Context<Self>) {
         self.confirm = None;
         self.busy.insert(key.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = job.await;
-            // Refresh first so the row never flashes its pre-action buttons.
+            // Atualiza primeiro, para a linha nunca piscar com os botões de antes da ação.
             reload(&this, cx).await;
             let _ = this.update(cx, |this, cx| {
                 this.busy.remove(&key);
@@ -312,8 +333,9 @@ impl Doca {
         .detach();
     }
 
-    // ---------- bottom panel (logs + details) ----------
+    // ---------- painel inferior (logs + detalhes) ----------
 
+    /// Abre o painel inferior (Logs ou Detalhes) para um container. Trocar de container reinicia os logs.
     fn open_panel(&mut self, id: String, name: String, tab: PanelTab, cx: &mut Context<Self>) {
         if self.panel.as_ref().is_none_or(|(p, _)| *p != id) {
             self.details = None;
@@ -327,12 +349,13 @@ impl Doca {
         cx.notify();
     }
 
+    /// Começa a seguir os logs do container.
     fn open_logs(&mut self, id: String, name: String, cx: &mut Context<Self>) {
         self.logs.clear();
         let mut rx = docker::follow_logs(id.clone());
         self.panel = Some((id, name));
         self.logs_live = true;
-        // Dropping this task (closing or switching) drops `rx`, which stops the stream.
+        // Descartar esta tarefa (fechar ou trocar de container) descarta `rx`, o que encerra o stream.
         self._logs_task = Some(cx.spawn(async move |this, cx| {
             while let Some(mut text) = rx.recv().await {
                 while let Ok(more) = rx.try_recv() {
@@ -350,6 +373,7 @@ impl Doca {
         cx.notify();
     }
 
+    /// Busca os detalhes (`docker inspect`) do container aberto no painel.
     fn load_details(&mut self, cx: &mut Context<Self>) {
         let Some((id, _)) = self.panel.clone() else { return };
         self._details_task = Some(cx.spawn(async move |this, cx| {
@@ -361,7 +385,7 @@ impl Doca {
         }));
     }
 
-    /// Reopens the log stream after a restart, closes the panel if the container is gone.
+    /// Reabre o stream de logs depois de um restart; fecha o painel se o container sumiu.
     fn follow_restarts(&mut self, cx: &mut Context<Self>) {
         let Some((id, name)) = self.panel.clone() else { return };
         match self.snap.containers.iter().find(|c| c.id == id) {
@@ -371,6 +395,7 @@ impl Doca {
         }
     }
 
+    /// Fecha o painel e solta as tarefas, o que também interrompe o stream de logs.
     fn close_panel(&mut self, cx: &mut Context<Self>) {
         self.panel = None;
         self._logs_task = None;
@@ -380,18 +405,19 @@ impl Doca {
         cx.notify();
     }
 
+    /// Acrescenta texto novo aos logs (sem cores ANSI), mantém só as últimas `MAX_LOG_LINES` linhas e rola até o fim.
     fn push_logs(&mut self, text: &str, cx: &mut Context<Self>) {
         let clean = docker::strip_ansi(text);
         self.logs.extend(clean.lines().map(|l| SharedString::from(l.to_string())));
         if self.logs.len() > MAX_LOG_LINES {
             self.logs.drain(..self.logs.len() - MAX_LOG_LINES);
         }
-        // ponytail: always follows the tail; add "pause scroll" if reading old lines gets annoying.
+        // ponytail: sempre acompanha o final; adicione "pausar rolagem" se ler linhas antigas incomodar.
         self.log_scroll.scroll_to_item(self.logs.len().saturating_sub(1), ScrollStrategy::Bottom);
         cx.notify();
     }
 
-    /// A crash notification was clicked: show that container's logs.
+    /// Uma notificação de queda foi clicada: mostra os logs desse container.
     fn show_crashed(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(c) = self.snap.containers.iter().find(|c| c.id == id) else {
             self.error = Some("Esse container já foi removido; os logs dele não existem mais.".into());
@@ -403,8 +429,9 @@ impl Doca {
         self.open_panel(id, name, PanelTab::Logs, cx);
     }
 
-    // ---------- pull ----------
+    // ---------- download ----------
 
+    /// Baixa a imagem digitada no campo, atualizando a barra de progresso. Ao terminar, recarrega a lista.
     fn start_pull(&mut self, cx: &mut Context<Self>) {
         let image = self.pull_field.read(cx).text.trim().to_string();
         if image.is_empty() || self.pulling.is_some() {
@@ -412,11 +439,11 @@ impl Doca {
         }
         let mut rx = docker::pull(image.clone());
         self.pulling = Some(Pull { image: image.clone(), fraction: 0.0, text: "Conectando ao registry…".into() });
-        // The task lives in its own field so finishing (pulling = None) does not drop it mid-run.
+        // A tarefa fica em um campo próprio para que terminar (pulling = None) não a descarte no meio.
         self._pull_task = Some(cx.spawn(async move |this, cx| {
             while let Some(mut update) = rx.recv().await {
                 while let Ok(newer) = rx.try_recv() {
-                    update = newer; // keep the latest; Done is always the last message
+                    update = newer; // fica com a mais recente; Done é sempre a última mensagem
                 }
                 let finished = this.update(cx, |this, cx| {
                     let finished = match update {
@@ -430,7 +457,7 @@ impl Doca {
                         PullUpdate::Done(res) => {
                             this.pulling = None;
                             match res {
-                                // Don't wipe a new name the user typed while this pull ran.
+                                // Não apaga um nome novo que o usuário digitou enquanto este download rodava.
                                 Ok(()) => this.pull_field.update(cx, |f, cx| {
                                     if f.text.trim() == image {
                                         f.clear(cx)
@@ -453,13 +480,15 @@ impl Doca {
         cx.notify();
     }
 
+    /// Cancela o download em andamento.
     fn cancel_pull(&mut self, cx: &mut Context<Self>) {
         self.pulling = None;
-        self._pull_task = None; // drops the receiver, which aborts the download
+        self._pull_task = None; // descarta o receptor, o que aborta o download
         cx.notify();
     }
-    // ---------- rendering ----------
+    // ---------- desenho da tela ----------
 
+    /// Barra lateral esquerda: logo, abas, botão de parar o Docker e a bolinha de status.
     fn rail(&self, cx: &mut Context<Self>) -> Div {
         let running = self.snap.containers.iter().filter(|c| c.state == "running").count();
         let (status, color) = match (&self.offline, self.loaded) {
@@ -515,6 +544,7 @@ impl Doca {
             )
     }
 
+    /// Botão de uma aba da barra lateral (o texto aparece como dica ao passar o mouse).
     fn nav(&self, tab: Tab, icon_name: &'static str, label: String, cx: &mut Context<Self>) -> Stateful<Div> {
         let active = self.tab == tab;
         div()
@@ -537,6 +567,8 @@ impl Doca {
             }))
     }
 
+    /// Cabeçalho da aba atual: título, resumo (contagens, CPU, memória) e os controles de cada aba
+    /// (filtro e busca em Containers, baixar imagem em Imagens).
     fn header(&self, cx: &mut Context<Self>) -> Div {
         let (title, subtitle) = match self.tab {
             Tab::Containers => {
@@ -547,7 +579,7 @@ impl Doca {
                 let usage = if running > 0 { format!(" · {} CPU · {}", percent(cpu), bytes(mem)) } else { String::new() };
                 ("Containers", format!("{running} de {} rodando{usage}", all.len()))
             }
-            // ponytail: no size total here; images share layers, so summing sizes overcounts.
+            // ponytail: sem total de tamanho aqui; imagens compartilham camadas, então somar os tamanhos conta em dobro.
             Tab::Images => {
                 let n = self.snap.images.len();
                 ("Imagens", format!("{n} {}", if n == 1 { "imagem" } else { "imagens" }))
@@ -612,6 +644,7 @@ impl Doca {
             .children(self.pull_progress())
     }
 
+    /// Seletor Todos / Rodando / Parados.
     fn filter_control(&self, cx: &mut Context<Self>) -> Div {
         let item = |id: &'static str, label: &'static str, f: Filter, cx: &mut Context<Self>| {
             segment(id, label, self.filter == f).on_click(cx.listener(move |this, _, _, cx| {
@@ -625,6 +658,7 @@ impl Doca {
             .child(item("f-stopped", "Parados", Filter::Stopped, cx))
     }
 
+    /// Barra de progresso do download de imagem (só aparece na aba Imagens).
     fn pull_progress(&self) -> Option<Div> {
         let p = self.pulling.as_ref().filter(|_| self.tab == Tab::Images)?;
         Some(
@@ -646,6 +680,7 @@ impl Doca {
         )
     }
 
+    /// Avisos coloridos no topo: parando/iniciando o Docker, Docker offline e nova versão do doca.
     fn banners(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let mut out = vec![];
         if self.stopping {
@@ -678,7 +713,7 @@ impl Doca {
         out
     }
 
-    /// Modal with the full error text (the banner cut long Docker messages off).
+    /// Janela modal com o texto completo do erro (o banner cortava mensagens longas do Docker).
     fn error_dialog(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let e = self.error.clone()?;
         let (title, hint) = explain_error(&e);
@@ -734,8 +769,8 @@ impl Doca {
         )
     }
 
-    /// Wraps `look` with the click behavior: runs `job` (with a second click to confirm when
-    /// `confirm`), and shows the busy look while it runs.
+    /// Envolve `look` com o comportamento do clique: executa `job` (com um segundo clique de confirmação quando
+    /// `confirm`) e mostra o visual de ocupado enquanto roda.
     fn guarded<Fut>(
         &self,
         key: String,
@@ -757,7 +792,7 @@ impl Doca {
             }));
         }
         look(if confirm { Guard::Confirm } else { Guard::Idle }).on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-            // The second click of a double-click must not count as the confirmation.
+            // O segundo clique de um duplo clique não conta como confirmação.
             if confirm && ev.click_count() > 1 {
                 return;
             }
@@ -766,6 +801,7 @@ impl Doca {
         }))
     }
 
+    /// Aba Containers: aplica filtro e busca e agrupa por projeto compose, um cartão por projeto.
     fn containers(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let query = self.search.read(cx).text.trim().to_lowercase();
         let visible: Vec<&Container> = self
@@ -779,15 +815,16 @@ impl Doca {
             })
             .filter(|c| query.is_empty() || [&c.name, &c.image, &c.project].iter().any(|s| s.to_lowercase().contains(&query)))
             .collect();
-        // Containers are sorted by (project, name), so each project is one contiguous run.
+        // Os containers vêm ordenados por (projeto, nome), então cada projeto é um trecho contínuo.
         let cards: Vec<Div> =
             visible.chunk_by(|a, b| a.project == b.project).map(|group| self.project_card(&group[0].project, group, !query.is_empty(), cx)).collect();
         let empty = if self.snap.containers.is_empty() { "Nenhum container ainda." } else { "Nenhum container encontrado com esse filtro." };
         list_area("containers", cards, empty)
     }
 
+    /// Recolhe ou expande um projeto (ignorado durante a busca, que mantém tudo aberto).
     fn toggle_project(&mut self, project: &str, cx: &mut Context<Self>) {
-        // While searching every group is forced open; don't flip hidden state.
+        // Durante a busca todos os grupos ficam abertos à força; não inverta o estado escondido.
         if !self.search.read(cx).text.trim().is_empty() {
             return;
         }
@@ -797,9 +834,11 @@ impl Doca {
         cx.notify();
     }
 
+    /// Cartão de um projeto compose (ou dos containers avulsos): cabeçalho com totais e os botões
+    /// "Iniciar tudo"/"Parar tudo", e uma linha para cada container.
     fn project_card(&self, project: &str, visible: &[&Container], searching: bool, cx: &mut Context<Self>) -> Div {
         let standalone = project.is_empty();
-        // Counts and bulk actions cover the whole project, even containers hidden by filters.
+        // Contagens e ações em massa valem para o projeto inteiro, mesmo containers escondidos por filtros.
         let all: Vec<&Container> = self.snap.containers.iter().filter(|c| c.project == project).collect();
         let running = all.iter().filter(|c| c.state == "running").count();
         let cpu: f64 = all.iter().filter_map(|c| c.cpu).sum();
@@ -809,7 +848,7 @@ impl Doca {
         let expanded = searching || !self.collapsed.contains(project);
         let p = project.to_string();
         let rows: Vec<Div> = if expanded {
-            // The header's bottom border already separates the first row.
+            // A borda inferior do cabeçalho já separa a primeira linha.
             visible.iter().enumerate().map(|(i, c)| self.container_row(c, cx).when(i == 0, |r| r.border_t_0())).collect()
         } else {
             vec![]
@@ -850,7 +889,7 @@ impl Doca {
             .px_4()
             .py_3()
             .bg(rgb(CARD_HEADER))
-            // gpui clips children to a rectangle, so the band rounds its own top corners (card radius - border).
+            // o gpui recorta os filhos num retângulo, então a faixa arredonda sozinha os cantos de cima (raio do cartão - borda).
             .rounded_t(px(11.))
             .when(rows.is_empty(), |d| d.rounded_b(px(11.)))
             .when(!rows.is_empty(), |d| d.border_b_1().border_color(rgb(BORDER)))
@@ -882,6 +921,7 @@ impl Doca {
         card().child(header).children(rows)
     }
 
+    /// Uma linha de container: nome, imagem, portas clicáveis, estado, minigráfico de CPU e botões de ação.
     fn container_row(&self, c: &Container, cx: &mut Context<Self>) -> Div {
         let id = c.id.clone();
         let name = c.name.clone();
@@ -991,7 +1031,7 @@ impl Doca {
             .child(
                 div().w(px(180.)).flex_none().flex().items_center().justify_end().gap_2().text_size(px(12.)).text_color(rgb(SUBTLE)).when(running, |d| {
                     let cpu: Vec<f32> = self.history.get(&c.id).map(|h| h.iter().map(|s| s.0).collect()).unwrap_or_default();
-                    // Scale at least to 5 % so an idle container doesn't look busy.
+                    // Escala de pelo menos 5 % para um container ocioso não parecer ocupado.
                     let max = cpu.iter().copied().fold(5., f32::max);
                     d.child(spark(&cpu, max, 20, 16., ACCENT).w(px(60.)).flex_none())
                         .child(format!("{} · {}", c.cpu.map(percent).unwrap_or_default(), c.mem.map(bytes).unwrap_or_default()))
@@ -1000,14 +1040,14 @@ impl Doca {
             .child(div().w(px(146.)).flex_none().flex().justify_end().gap_1().children(actions))
     }
 
-    /// "⋯" button with a small menu: details and remove (with confirmation).
+    /// Botão "⋯" com um menu pequeno: detalhes e remover (com confirmação).
     fn more_menu(&self, c: &Container, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = c.id.clone();
         let open = self.menu.as_deref() == Some(id.as_str());
         let button = {
             let id = id.clone();
-            // Only opens: while open, a click anywhere outside the menu (this button included) closes it
-            // via on_mouse_down_out; a toggle here would reopen it on the following mouse up.
+            // Só abre: com o menu aberto, um clique em qualquer lugar fora dele (inclusive neste botão) o fecha
+            // via on_mouse_down_out; alternar aqui o reabriria no mouse up seguinte.
             icon_button(SharedString::from(format!("more-{id}")), "more", Tone::Secondary).tooltip(tip("Mais ações")).when(
                 !open,
                 |b| {
@@ -1077,7 +1117,7 @@ impl Doca {
             }))
             .child(details)
             .child(remove);
-        // The wrapper pins the anchored origin to the button's corner (the button centers its children).
+        // O invólucro prende a origem ancorada no canto do botão (o botão centraliza os filhos).
         button.child(
             div().absolute().top_0().left_0().child(
                 deferred(
@@ -1093,6 +1133,7 @@ impl Doca {
         )
     }
 
+    /// Aba Imagens: lista as imagens com tamanho e idade, marca as que estão em uso e permite remover.
     fn images(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let (used, _) = docker::in_use(&self.snap.containers);
         let rows: Vec<Div> = self
@@ -1124,7 +1165,7 @@ impl Doca {
                         icon_look(key, "trash", Tone::Danger, "Remover imagem"),
                         move |_| {
                             let id = id.clone();
-                            // force untags every tag shown in the row; images used by a running container stay protected.
+                            // force remove a tag de todas as tags mostradas na linha; imagens usadas por um container rodando continuam protegidas.
                             let opts = RemoveImageOptionsBuilder::new().force(true).build();
                             docker::run(|d| async move { d.remove_image(&id, Some(opts), None).await.map(drop) })
                         },
@@ -1136,6 +1177,7 @@ impl Doca {
         list_area("images", cards, "Nenhuma imagem.")
     }
 
+    /// Aba Volumes: lista os volumes, marca os que estão em uso e permite remover.
     fn volumes(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let (_, used) = docker::in_use(&self.snap.containers);
         let rows: Vec<Div> = self
@@ -1175,6 +1217,7 @@ impl Doca {
         list_area("volumes", cards, "Nenhum volume.")
     }
 
+    /// Painel inferior, com as abas Logs e Detalhes do container selecionado.
     fn bottom_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
         let (_, name) = self.panel.as_ref()?;
         let tab = |id: &'static str, label: &'static str, which: PanelTab, cx: &mut Context<Self>| {
@@ -1208,6 +1251,7 @@ impl Doca {
         Some(div().flex_none().px_5().pb_4().child(card().h(px(320.)).child(header).child(body)))
     }
 
+    /// Corpo da aba Logs. A lista é virtualizada (só desenha as linhas visíveis), por isso aguenta milhares de linhas.
     fn logs_body(&self, cx: &mut Context<Self>) -> Div {
         div().flex_1().min_h_0().px_4().pb_3().font_family(MONO).text_size(px(12.)).text_color(rgb(SUBTLE)).child(
             uniform_list(
@@ -1217,7 +1261,7 @@ impl Doca {
                     range.map(|i| div().whitespace_nowrap().child(this.logs[i].clone())).collect()
                 }),
             )
-            // Long lines scroll horizontally instead of being clipped (monospace: longest = widest).
+            // Linhas longas rolam na horizontal em vez de serem cortadas (monoespaçada: a mais longa = a mais larga).
             .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
             .with_width_from_item(self.logs.iter().enumerate().max_by_key(|(_, l)| l.len()).map(|(i, _)| i))
             .track_scroll(&self.log_scroll)
@@ -1225,7 +1269,7 @@ impl Doca {
         )
     }
 
-    /// CPU and memory charts for the container open in the panel (none while it isn't running).
+    /// Gráficos de CPU e memória do container aberto no painel (nenhum enquanto ele não está rodando).
     fn usage_charts(&self) -> Option<Div> {
         let h = self.history.get(&self.panel.as_ref()?.0).filter(|h| !h.is_empty())?;
         let chart = |title: &str, now: String, values: Vec<f32>, max: f32, color: u32| {
@@ -1258,6 +1302,7 @@ impl Doca {
         )
     }
 
+    /// Corpo da aba Detalhes: gráficos de uso e os campos do `docker inspect`.
     fn details_body(&self) -> Stateful<Div> {
         let body = div().id("details").flex_1().min_h_0().overflow_y_scroll().px_4().pb_3().text_size(px(12.));
         match &self.details {
@@ -1283,6 +1328,8 @@ impl Doca {
     }
 }
 
+/// O gpui chama `render` para desenhar a janela: barra lateral, cabeçalho, avisos, aba atual,
+/// painel inferior e, por cima de tudo, o diálogo de erro (se houver).
 impl Render for Doca {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.tab {
@@ -1316,6 +1363,7 @@ impl Render for Doca {
     }
 }
 
+/// Aparência de um botão protegido (ver `guarded`): normal, esperando o 2º clique de confirmação, ou ocupado.
 #[derive(Clone, Copy, PartialEq)]
 enum Guard {
     Idle,
@@ -1323,6 +1371,7 @@ enum Guard {
     Busy,
 }
 
+/// Como um botão só de ícone aparece em cada estado de `Guard`.
 fn icon_look(id: String, name: &'static str, tone: Tone, label: &'static str) -> impl FnOnce(Guard) -> Stateful<Div> {
     let id = SharedString::from(id);
     move |g| match g {
@@ -1332,6 +1381,7 @@ fn icon_look(id: String, name: &'static str, tone: Tone, label: &'static str) ->
     }
 }
 
+/// Como um botão com texto aparece em cada estado de `Guard`.
 fn text_look(id: impl Into<SharedString>, icon_name: Option<&'static str>, label: &'static str, tone: Tone) -> impl FnOnce(Guard) -> Stateful<Div> {
     let id = id.into();
     move |g| match g {
@@ -1341,6 +1391,7 @@ fn text_look(id: impl Into<SharedString>, icon_name: Option<&'static str>, label
     }
 }
 
+/// Item do menu "⋯" de cada container.
 fn menu_item(id: String, icon_name: &'static str, label: &'static str, color: u32) -> Stateful<Div> {
     div()
         .id(SharedString::from(id))
@@ -1357,10 +1408,12 @@ fn menu_item(id: String, icon_name: &'static str, label: &'static str, color: u3
         .child(label)
 }
 
+/// Moldura dos botões segmentados (Todos/Rodando/Parados, Logs/Detalhes).
 fn segmented() -> Div {
     div().flex().flex_none().p(px(2.)).rounded_lg().bg(rgb(CARD)).border_1().border_color(rgb(BORDER))
 }
 
+/// Um segmento do botão segmentado; o ativo fica destacado.
 fn segment(id: &'static str, label: &'static str, active: bool) -> Stateful<Div> {
     div()
         .id(id)
@@ -1374,6 +1427,8 @@ fn segment(id: &'static str, label: &'static str, active: bool) -> Stateful<Div>
         .child(label)
 }
 
+/// Notificação do Windows avisando que um container caiu. O `id` vira a tag, para a notificação
+/// poder ser retirada quando o container for removido.
 fn notify_crash(id: &str, name: &str, exit_code: &str, cx: &mut App) {
     cx.show_system_notification(SystemNotification {
         tag: id.to_string().into(),
@@ -1383,7 +1438,7 @@ fn notify_crash(id: &str, name: &str, exit_code: &str, cx: &mut App) {
     });
 }
 
-/// Title and, for common Docker failures, a plain-language hint for the error dialog.
+/// Título e, para falhas comuns do Docker, uma dica em linguagem simples para o diálogo de erro.
 fn explain_error(e: &str) -> (&'static str, Option<String>) {
     let lower = e.to_lowercase();
     if lower.contains("port is already allocated") || lower.contains("address already in use") || lower.contains("bind for") {
@@ -1400,6 +1455,7 @@ fn explain_error(e: &str) -> (&'static str, Option<String>) {
     ("Não foi possível concluir a ação", None)
 }
 
+/// Linha padrão das listas: separador no topo e destaque ao passar o mouse.
 fn row() -> Div {
     div()
         .flex()
@@ -1412,6 +1468,7 @@ fn row() -> Div {
         .hover(|s| s.bg(rgb(ROW_HOVER)))
 }
 
+/// Faixa de aviso: amarela (`Kind::Warn`) ou vermelha (qualquer outro).
 fn banner(text: String, kind: Kind) -> Div {
     let (fg, bg, border) = if kind == Kind::Warn { (AMBER, AMBER_BG, 0x5a4314) } else { (RED, RED_BG, 0x5a1f28) };
     div()
@@ -1432,6 +1489,7 @@ fn banner(text: String, kind: Kind) -> Div {
         .child(div().flex_1().child(text))
 }
 
+/// Área rolável com os cartões, ou a mensagem `empty` quando não há nenhum.
 fn list_area(id: &'static str, cards: Vec<Div>, empty: &'static str) -> Stateful<Div> {
     div()
         .id(id)
@@ -1447,10 +1505,12 @@ fn list_area(id: &'static str, cards: Vec<Div>, empty: &'static str) -> Stateful
         .children(cards)
 }
 
+/// Container "vivo" = ocupa recursos: rodando, reiniciando ou pausado.
 fn is_live(state: &str) -> bool {
     matches!(state, "running" | "restarting" | "paused")
 }
 
+/// Idade em texto ("há 5 min", "há 2 dias") a partir de um timestamp Unix.
 fn ago(unix: i64) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     match (now - unix).max(0) {
@@ -1461,20 +1521,22 @@ fn ago(unix: i64) -> String {
     }
 }
 
+/// Ponto de entrada: carrega a fonte, abre a janela maximizada, liga o ícone da bandeja
+/// e as notificações, e entrega o controle ao gpui.
 fn main() {
     application().with_assets(ui::Assets).run(|cx: &mut App| {
         if let Err(e) = cx.text_system().add_fonts(vec![Cow::Borrowed(include_bytes!("../assets/InterVariable.ttf"))]) {
             eprintln!("doca: fonte Inter não carregou ({e}); usando a fonte padrão");
         }
-        // Windows needs an app identity (AppUserModelID) to show toast notifications.
+        // O Windows precisa de uma identidade de app (AppUserModelID) para mostrar notificações.
         cx.set_app_identity("doca.docker-manager", "doca");
-        // DOCA_OFFSCREEN=1: the window opens without taking focus, so a test script can move it
-        // off-screen and take screenshots without disturbing the user's desktop.
+        // DOCA_OFFSCREEN=1: a janela abre sem pegar o foco, para um script de teste movê-la para fora da tela
+        // e tirar capturas sem atrapalhar a área de trabalho do usuário.
         let offscreen = std::env::var_os("DOCA_OFFSCREEN").is_some();
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let window = cx.open_window(
             WindowOptions {
-                // Opens maximized; `bounds` is the size the window returns to when un-maximized.
+                // Abre maximizado; `bounds` é o tamanho para o qual a janela volta ao sair do maximizado.
                 window_bounds: Some(WindowBounds::Maximized(bounds)),
                 titlebar: Some(TitlebarOptions { title: Some("doca".into()), ..Default::default() }),
                 focus: !offscreen,
@@ -1503,17 +1565,17 @@ fn main() {
                     if let Ok(RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
                         tray::set_main_window(h.hwnd.get());
                     }
-                    // The X button only hides doca into the tray; "Sair" in the tray menu really quits.
+                    // O botão X só esconde o doca na bandeja; "Sair" no menu da bandeja é que fecha de verdade.
                     window.on_window_should_close(cx, |_, _| {
                         tray::hide_main_window();
                         false
                     });
-                    // Started with Windows: stay in the tray until the user opens it.
+                    // Iniciado com o Windows: fica na bandeja até o usuário abrir.
                     if std::env::args().any(|a| a == "--background") {
                         tray::hide_main_window();
                     }
                 });
-                // Clicking a crash notification brings the window up on that container's logs.
+                // Clicar numa notificação de queda traz a janela para os logs desse container.
                 cx.on_system_notification_response(move |response, cx| {
                     let _ = handle.update(cx, |this, window, cx| {
                         tray::show_main_window();
@@ -1522,7 +1584,7 @@ fn main() {
                     });
                 });
             }),
-            // No console in release builds: if the window can't open, exit instead of lingering invisibly.
+            // Sem console em builds de release: se a janela não abrir, sai em vez de ficar invisível.
             Err(_) => cx.update(|cx| cx.quit()),
         })
         .detach();

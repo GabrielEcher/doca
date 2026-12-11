@@ -1,5 +1,5 @@
-//! Notification-area icon (gpui has none): click opens the window, right-click opens a small menu.
-//! Closing the window only hides it, so doca keeps watching Docker and can notify about crashes.
+//! Ícone na área de notificação (o gpui não tem): clique abre a janela, botão direito abre um menu pequeno.
+//! Fechar a janela só a esconde, então o doca continua vigiando o Docker e pode avisar sobre quedas.
 
 use std::sync::{
     OnceLock,
@@ -16,7 +16,7 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-/// What the user chose in the tray menu (opening the window is handled right here).
+/// O que o usuário escolheu no menu da bandeja (abrir a janela é tratado aqui mesmo).
 pub enum Event {
     Quit,
     QuitAndStopDocker,
@@ -28,21 +28,24 @@ const ID_QUIT: usize = 2;
 const ID_QUIT_STOP: usize = 3;
 
 static EVENTS: OnceLock<UnboundedSender<Event>> = OnceLock::new();
-/// doca's main window and the hidden window that receives the tray messages (HWND values).
+/// Janela principal do doca e a janela invisível que recebe as mensagens da bandeja (valores de HWND).
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 static TRAY: AtomicIsize = AtomicIsize::new(0);
-/// Explorer broadcasts this when it restarts; the icon must be added again.
+/// O Explorer envia isto quando reinicia; o ícone precisa ser adicionado de novo.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
+/// Inicia o ícone da bandeja numa thread própria. As escolhas do menu chegam pelo canal `events`.
 pub fn start(events: UnboundedSender<Event>) {
     let _ = EVENTS.set(events);
     std::thread::spawn(run);
 }
 
+/// Guarda a janela principal (HWND) para podermos mostrá-la e escondê-la.
 pub fn set_main_window(hwnd: isize) {
     MAIN.store(hwnd, Relaxed);
 }
 
+/// Mostra a janela principal e a traz para frente.
 pub fn show_main_window() {
     let hwnd = HWND(MAIN.load(Relaxed) as _);
     if !hwnd.0.is_null() {
@@ -54,6 +57,7 @@ pub fn show_main_window() {
     }
 }
 
+/// Esconde a janela principal; o doca continua rodando na bandeja.
 pub fn hide_main_window() {
     let hwnd = HWND(MAIN.load(Relaxed) as _);
     if !hwnd.0.is_null() {
@@ -63,7 +67,7 @@ pub fn hide_main_window() {
     }
 }
 
-/// Takes the icon out of the tray (otherwise Windows keeps a ghost until the mouse passes over it).
+/// Tira o ícone da bandeja (senão o Windows mantém um fantasma até o mouse passar por cima).
 pub fn remove() {
     let hwnd = HWND(TRAY.load(Relaxed) as _);
     if !hwnd.0.is_null() {
@@ -73,23 +77,27 @@ pub fn remove() {
     }
 }
 
+/// Identificação do nosso ícone para o Windows (janela invisível + id 1).
 fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() }
 }
 
+/// Envia um evento ao app (ignorado se o app já fechou).
 fn send(event: Event) {
     if let Some(tx) = EVENTS.get() {
         let _ = tx.send(event);
     }
 }
 
+/// Thread da bandeja: cria uma janela invisível só para receber mensagens, adiciona o ícone
+/// e roda o laço de mensagens do Windows.
 fn run() {
     unsafe {
         let Ok(module) = GetModuleHandleW(None) else { return };
         let hinstance = HINSTANCE(module.0);
         let class = w!("doca_tray");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinstance, lpszClassName: class, ..Default::default() });
-        // Message-only window: invisible, exists just to receive the tray callbacks.
+        // Janela só de mensagens: invisível, existe apenas para receber os retornos da bandeja.
         let Ok(hwnd) =
             CreateWindowExW(Default::default(), class, w!("doca tray"), Default::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hinstance), None)
         else {
@@ -106,11 +114,12 @@ fn run() {
     }
 }
 
+/// Adiciona o ícone à bandeja (é chamado de novo se o Explorer reiniciar).
 unsafe fn add_icon(hwnd: HWND, hinstance: HINSTANCE) {
     let mut data = icon_data(hwnd);
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = WM_TRAY;
-    // Resource 1 is doca's icon, embedded by build.rs.
+    // O recurso 1 é o ícone do doca, embutido pelo build.rs.
     data.hIcon = unsafe { LoadIconW(Some(hinstance), PCWSTR(1 as _)) }.unwrap_or_default();
     for (slot, c) in data.szTip.iter_mut().zip("doca".encode_utf16()) {
         *slot = c;
@@ -118,6 +127,7 @@ unsafe fn add_icon(hwnd: HWND, hinstance: HINSTANCE) {
     let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
 }
 
+/// Recebe as mensagens da janela invisível: clique no ícone, pedido de fechar e reinício do Explorer.
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_TRAY => {
@@ -128,7 +138,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
-        // A polite "please exit" aimed at the tray window (the shell, or a test script).
+        // Um "por favor, feche" educado enviado à janela da bandeja (pelo shell ou por um script de teste).
         WM_CLOSE => {
             send(Event::Quit);
             LRESULT(0)
@@ -143,6 +153,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
+/// Mostra o menu do botão direito e executa a opção escolhida.
 unsafe fn menu(hwnd: HWND) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -152,7 +163,7 @@ unsafe fn menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, ID_QUIT_STOP, w!("Sair e parar o Docker"));
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
-        // Required, or the menu doesn't close when the user clicks elsewhere.
+        // Necessário, senão o menu não fecha quando o usuário clica fora.
         let _ = SetForegroundWindow(hwnd);
         let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, hwnd, None);
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));

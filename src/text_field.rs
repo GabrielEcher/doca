@@ -1,6 +1,6 @@
-//! A one-line text field: typing, Backspace, Ctrl+A/C/X/V, Esc (clears), Enter (emits `Submit`).
-// ponytail: cursor always at the end, selection is all-or-nothing (Ctrl+A), no IME; build on gpui's
-// examples/input.rs (EntityInputHandler) if editing in the middle of the text is ever needed.
+//! Campo de texto de uma linha: digitação, Backspace, Ctrl+A/C/X/V, Esc (limpa), Enter (emite `Submit`).
+// ponytail: o cursor fica sempre no fim, a seleção é tudo-ou-nada (Ctrl+A), sem IME; use como base o
+// examples/input.rs do gpui (EntityInputHandler) se um dia for preciso editar no meio do texto.
 
 use gpui::{
     App, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString, Window, div,
@@ -9,11 +9,13 @@ use gpui::{
 
 use crate::ui::{ACCENT, BORDER, CARD, FAINT, MUTED, SELECTION, TEXT, icon};
 
+/// Evento emitido quando o usuário aperta Enter no campo.
 pub struct Submit;
 
+/// Campo de texto de uma linha (o gpui não traz um pronto).
 pub struct TextField {
     pub text: String,
-    /// The whole text is selected (Ctrl+A): the next edit replaces it.
+    /// Todo o texto está selecionado (Ctrl+A): a próxima edição o substitui.
     selected: bool,
     placeholder: SharedString,
     icon: Option<&'static str>,
@@ -29,20 +31,23 @@ impl Focusable for TextField {
 }
 
 impl TextField {
+    /// Cria o campo vazio, com o texto de dica (`placeholder`) e um ícone opcional.
     pub fn new(placeholder: &'static str, icon: Option<&'static str>, cx: &mut Context<Self>) -> Self {
         Self { text: String::new(), selected: false, placeholder: placeholder.into(), icon, focus: cx.focus_handle() }
     }
 
+    /// Apaga o texto.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.text.clear();
         self.selected = false;
         cx.notify();
     }
 
+    /// Trata cada tecla: digitação, Backspace, Ctrl+A/C/X/V, Esc e Enter.
     fn key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let m = &ks.modifiers;
-        // AltGr (e.g. "/" on some layouts) comes as ctrl+alt, so shortcuts require ctrl without alt.
+        // AltGr (ex.: "/" em alguns layouts) chega como ctrl+alt, então os atalhos exigem ctrl sem alt.
         let ctrl = m.control && !m.alt;
         let selected = std::mem::take(&mut self.selected);
         match ks.key.as_str() {
@@ -72,12 +77,12 @@ impl TextField {
             _ => match &ks.key_char {
                 Some(c) if ev.prefer_character_input || !(m.control || m.alt || m.platform) => {
                     if selected {
-                        self.text.clear(); // typing replaces the selection
+                        self.text.clear(); // digitar substitui a seleção
                     }
                     self.text.push_str(c);
                 }
                 _ => {
-                    self.selected = selected; // keys we don't handle (arrows, Shift…) keep it
+                    self.selected = selected; // teclas que não tratamos (setas, Shift…) mantêm a seleção
                     return;
                 }
             },
@@ -124,7 +129,7 @@ impl Render for TextField {
                     .flex()
                     .items_center()
                     .overflow_hidden()
-                    // Long text overflows to the left, keeping its end and the caret visible.
+                    // Texto longo transborda para a esquerda, mantendo o fim e o cursor visíveis.
                     .justify_end()
                     .when(focused && self.text.is_empty(), |d| d.child(caret()))
                     .child(
@@ -141,6 +146,7 @@ impl Render for TextField {
     }
 }
 
+/// Barra vertical que marca o cursor.
 fn caret() -> gpui::Div {
     div().w(px(1.)).h(px(16.)).flex_none().bg(rgb(TEXT))
 }

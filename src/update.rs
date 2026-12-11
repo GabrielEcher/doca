@@ -1,20 +1,21 @@
-//! "New version available" check against the GitHub releases of doca.
+//! Verificação de "nova versão disponível" nas releases do GitHub do doca.
 
-/// Latest GitHub release of doca; each release should have the installer attached.
+/// Última release do doca no GitHub; cada release deve ter o instalador anexado.
 const LATEST_RELEASE_API: &str = "https://api.github.com/repos/GabrielEcher/doca/releases/latest";
 
+/// Uma versão nova encontrada: o número e o link (instalador anexado ou página da release).
 pub struct Update {
     pub version: String,
     pub page: String,
 }
 
-/// The latest release if it is newer than this build. Blocks (curl, up to 10 s): call from a background thread.
+/// A última release, se for mais nova que esta versão. Bloqueia (curl, até 10 s): chame de uma thread em segundo plano.
 pub fn check() -> Option<Update> {
     use std::os::windows::process::CommandExt;
     if LATEST_RELEASE_API.is_empty() {
         return None;
     }
-    // curl.exe ships with Windows 10+, so no HTTP client dependency is needed.
+    // O curl.exe vem com o Windows 10+, então não é preciso uma dependência de cliente HTTP.
     let out = std::process::Command::new("curl.exe")
         .args(["-sSL", "--max-time", "10", "-H", "User-Agent: doca", "-H", "Accept: application/vnd.github+json", LATEST_RELEASE_API])
         .creation_flags(0x0800_0000)
@@ -23,11 +24,12 @@ pub fn check() -> Option<Update> {
     parse(&String::from_utf8_lossy(&out.stdout), env!("CARGO_PKG_VERSION"))
 }
 
+/// Lê a resposta do GitHub. Devolve `Some` só se a versão for mais nova que `current`.
 fn parse(json: &str, current: &str) -> Option<Update> {
     let release: serde_json::Value = serde_json::from_str(json).ok()?;
     let tag = release["tag_name"].as_str()?;
     let version = tag.trim_start_matches('v');
-    // Straight to the installer download when one is attached; the release page otherwise.
+    // Vai direto ao download do instalador quando há um anexado; senão, à página da release.
     let installer = release["assets"]
         .as_array()
         .into_iter()
@@ -38,7 +40,7 @@ fn parse(json: &str, current: &str) -> Option<Update> {
     newer(version, current).then(|| Update { version: version.into(), page: page.into() })
 }
 
-/// "0.10.0" > "0.9.2": compares the dotted numbers, not the text.
+/// "0.10.0" > "0.9.2": compara os números separados por ponto, não o texto.
 fn newer(latest: &str, current: &str) -> bool {
     let nums = |v: &str| v.split('.').map(|p| p.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
     nums(latest) > nums(current)

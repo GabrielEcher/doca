@@ -1,5 +1,5 @@
-//! Docker access. bollard needs tokio, gpui has its own executor: every call runs on a
-//! small tokio runtime and hands back a plain future the UI can await.
+//! Acesso ao Docker. O bollard precisa do tokio e o gpui tem seu próprio executor: toda chamada roda
+//! num runtime tokio pequeno e devolve um future comum que a interface pode aguardar.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -28,11 +28,12 @@ static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .expect("failed to start tokio runtime")
 });
 
-/// Client cached per resolved host, so `docker context use` / DOCKER_HOST changes are followed.
+/// Cliente guardado por host resolvido, para acompanhar mudanças de `docker context use` / DOCKER_HOST.
 static DOCKER: Mutex<Option<(String, Docker)>> = Mutex::new(None);
 
+/// Cliente do Docker, criado na primeira chamada e recriado se o host mudar.
 fn client() -> Result<Docker, String> {
-    // Same resolution as the CLI: DOCKER_HOST, then the active context (npipe/tcp; no ssh/TLS).
+    // Mesma resolução da CLI: DOCKER_HOST e depois o contexto ativo (npipe/tcp; sem ssh/TLS).
     let host = bollard::context::resolve_host("npipe:////./pipe/docker_engine").map_err(|e| e.to_string())?;
     let mut cached = DOCKER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((h, d)) = &*cached
@@ -46,7 +47,7 @@ fn client() -> Result<Docker, String> {
     Ok(d)
 }
 
-/// Runs `f` on the tokio runtime; the returned future can be awaited from gpui.
+/// Executa `f` no runtime tokio; o future devolvido pode ser aguardado a partir do gpui.
 pub fn run<T, Fut>(f: impl FnOnce(Docker) -> Fut) -> impl Future<Output = Result<T, String>>
 where
     Fut: Future<Output = Result<T, Error>> + Send + 'static,
@@ -56,6 +57,7 @@ where
     async move { handle?.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string()) }
 }
 
+/// Um container com o que a lista precisa. `cpu` e `mem` só existem enquanto ele roda.
 pub struct Container {
     pub id: String,
     pub name: String,
@@ -64,13 +66,14 @@ pub struct Container {
     pub image_id: String,
     pub state: String,
     pub status: String,
-    /// (host port, container port, is tcp)
+    /// (porta no host, porta no container, é tcp)
     pub ports: Vec<(u16, u16, bool)>,
     pub volumes: Vec<String>,
     pub cpu: Option<f64>,
     pub mem: Option<u64>,
 }
 
+/// Uma imagem local (`created` em segundos Unix, `size` em bytes).
 pub struct Image {
     pub id: String,
     pub tag: String,
@@ -78,17 +81,21 @@ pub struct Image {
     pub created: i64,
 }
 
+/// Um volume Docker.
 pub struct Volume {
     pub name: String,
     pub driver: String,
 }
 
+/// Foto do Docker num instante: tudo o que as três abas mostram.
 pub struct Snapshot {
     pub containers: Vec<Container>,
     pub images: Vec<Image>,
     pub volumes: Vec<Volume>,
 }
 
+/// Lê containers, imagens e volumes e mede CPU/memória dos containers que estão rodando
+/// (uma consulta por container, todas em paralelo).
 pub async fn snapshot(d: Docker) -> Result<Snapshot, Error> {
     let opts = ListContainersOptionsBuilder::new().all(true).build();
     let list = d.list_containers(Some(opts)).await?;
@@ -107,7 +114,7 @@ pub async fn snapshot(d: Docker) -> Result<Snapshot, Error> {
                 })
                 .collect();
             ports.sort_unstable();
-            ports.dedup(); // docker lists each port twice (IPv4 + IPv6)
+            ports.dedup(); // o Docker lista cada porta duas vezes (IPv4 + IPv6)
             Container {
                 id: c.id.unwrap_or_default(),
                 name: c
@@ -134,14 +141,14 @@ pub async fn snapshot(d: Docker) -> Result<Snapshot, Error> {
         .collect();
     containers.sort_by(|a, b| (&a.project, &a.name).cmp(&(&b.project, &b.name)));
 
-    // ponytail: one stats request per running container each refresh; fine for dozens, switch to
-    // long-lived streaming stats if you run hundreds.
+    // ponytail: uma consulta de stats por container rodando a cada atualização; serve para dezenas, troque por
+    // stats em streaming contínuo se você rodar centenas.
     let stats = join_all(containers.iter().filter(|c| c.state == "running").map(|c| {
         let d = d.clone();
         let id = c.id.clone();
         async move {
             let opts = StatsOptionsBuilder::new().stream(false).build();
-            // A hung container must not stall the whole refresh.
+            // Um container travado não pode atrasar a atualização inteira.
             let s = tokio::time::timeout(Duration::from_secs(5), d.stats(&id, Some(opts)).next()).await.ok()??.ok()?;
             Some((id, cpu_percent(&s), mem_used(&s)))
         }
@@ -154,7 +161,7 @@ pub async fn snapshot(d: Docker) -> Result<Snapshot, Error> {
         }
     }
 
-    // Only the container list decides "offline"; a failing image/volume list just shows empty.
+    // Só a lista de containers decide "offline"; falha em imagens/volumes apenas mostra a lista vazia.
     let mut images: Vec<Image> = d
         .list_images(None::<ListImagesOptions>)
         .await
@@ -183,7 +190,7 @@ pub async fn snapshot(d: Docker) -> Result<Snapshot, Error> {
     Ok(Snapshot { containers, images, volumes })
 }
 
-/// Same formula as `docker stats`.
+/// Mesma fórmula do `docker stats`.
 fn cpu_percent(s: &ContainerStatsResponse) -> Option<f64> {
     let cur = s.cpu_stats.as_ref()?;
     let pre = s.precpu_stats.as_ref()?;
@@ -195,16 +202,16 @@ fn cpu_percent(s: &ContainerStatsResponse) -> Option<f64> {
     Some(cpu / sys * cur.online_cpus.unwrap_or(1) as f64 * 100.0)
 }
 
-/// Same as `docker stats`: usage minus page cache.
+/// Igual ao `docker stats`: uso menos cache de páginas.
 fn mem_used(s: &ContainerStatsResponse) -> Option<u64> {
     let m = s.memory_stats.as_ref()?;
     let cache = m.stats.as_ref().and_then(|st| st.get("inactive_file")).copied().unwrap_or(0);
     Some(m.usage?.saturating_sub(cache))
 }
 
-/// Streams the last 500 log lines and then follows, sending only whole lines (TTY containers
-/// deliver arbitrary byte chunks). The channel closes when the container stops.
-/// Dropping the receiver ends the stream.
+/// Envia as últimas 500 linhas de log e depois segue o stream, mandando só linhas inteiras (containers com TTY
+/// entregam pedaços de bytes arbitrários). O canal fecha quando o container para.
+/// Descartar o receptor encerra o stream.
 pub fn follow_logs(id: String) -> mpsc::UnboundedReceiver<String> {
     let (tx, rx) = mpsc::unbounded_channel();
     let docker = match client() {
@@ -243,7 +250,7 @@ pub fn follow_logs(id: String) -> mpsc::UnboundedReceiver<String> {
     rx
 }
 
-/// Splits off everything up to the last newline (or 64 KB of a line that never ends).
+/// Separa tudo até a última quebra de linha (ou 64 KB de uma linha que nunca termina).
 fn take_lines(buf: &mut Vec<u8>) -> Option<String> {
     let cut = match buf.iter().rposition(|&b| b == b'\n') {
         Some(i) => i + 1,
@@ -255,8 +262,8 @@ fn take_lines(buf: &mut Vec<u8>) -> Option<String> {
     Some(String::from_utf8_lossy(&done).into_owned())
 }
 
-/// Starts the local Docker Desktop engine in the background. Resolves to false when there is
-/// nothing to start: another engine is configured (remote/tcp context) or Docker Desktop isn't installed.
+/// Inicia o engine local do Docker Desktop em segundo plano. Resolve para false quando não há
+/// nada a iniciar: outro engine está configurado (contexto remoto/tcp) ou o Docker Desktop não está instalado.
 pub fn start_engine() -> impl Future<Output = bool> {
     let job = RT.spawn_blocking(|| {
         use std::os::windows::process::CommandExt;
@@ -267,7 +274,7 @@ pub fn start_engine() -> impl Future<Output = bool> {
             return false;
         }
         hide_dashboard_on_start();
-        // `docker desktop start` (Docker Desktop 4.37+) starts the engine without opening the dashboard.
+        // `docker desktop start` (Docker Desktop 4.37+) inicia o engine sem abrir o painel.
         let cli = Command::new("docker")
             .args(["desktop", "start", "--detach"])
             .stdout(Stdio::null())
@@ -284,7 +291,7 @@ pub fn start_engine() -> impl Future<Output = bool> {
     async move { job.await.unwrap_or(false) }
 }
 
-/// Stops Docker Desktop (and with it every container) via `docker desktop stop`.
+/// Para o Docker Desktop (e com ele todos os containers) via `docker desktop stop`.
 pub fn stop_engine() -> impl Future<Output = Result<(), String>> {
     let job = RT.spawn_blocking(|| {
         use std::os::windows::process::CommandExt;
@@ -307,9 +314,9 @@ pub fn stop_engine() -> impl Future<Output = Result<(), String>> {
     async move { job.await.unwrap_or_else(|e| Err(e.to_string())) }
 }
 
-/// Docker Desktop opens a window when it starts: the dashboard, or its welcome/sign-in screen until it
-/// has shown it once. doca only needs the engine, so it turns both off. Docker Desktop reads these on
-/// its next start, so they're written just before starting it.
+/// O Docker Desktop abre uma janela ao iniciar: o painel, ou a tela de boas-vindas/login até ela ter sido
+/// exibida uma vez. O doca só precisa do engine, então desliga as duas. O Docker Desktop lê essas opções
+/// no próximo início, por isso elas são gravadas logo antes de iniciá-lo.
 fn hide_dashboard_on_start() {
     let Ok(appdata) = std::env::var("APPDATA") else { return };
     let path = std::path::Path::new(&appdata).join(r"Docker\settings-store.json");
@@ -319,8 +326,8 @@ fn hide_dashboard_on_start() {
     }
 }
 
-/// The settings JSON with both window-opening flags turned off, keeping every other key;
-/// None if they already are, or the JSON is unreadable.
+/// O JSON de configurações com as duas opções que abrem janela desligadas, mantendo todas as outras chaves;
+/// None se já estiverem desligadas ou se o JSON for ilegível.
 fn with_dashboard_hidden(json: &str) -> Option<String> {
     let mut settings: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).ok()?;
     let mut changed = false;
@@ -333,8 +340,8 @@ fn with_dashboard_hidden(json: &str) -> Option<String> {
     changed.then(|| serde_json::to_string_pretty(&settings).ok()).flatten()
 }
 
-/// Opens an interactive shell (bash if present, else sh) in a new console window.
-/// The returned future resolves to true if the shell failed within 3 s (e.g. no `sh` in the image).
+/// Abre um shell interativo (bash se existir, senão sh) numa nova janela de console.
+/// O future devolvido resolve para true se o shell falhou em até 3 s (ex.: a imagem não tem `sh`).
 pub fn open_shell(id: &str) -> std::io::Result<impl Future<Output = bool> + use<>> {
     use std::os::windows::process::CommandExt;
     const CREATE_NEW_CONSOLE: u32 = 0x10;
@@ -350,8 +357,8 @@ pub fn open_shell(id: &str) -> std::io::Result<impl Future<Output = bool> + use<
     Ok(async move { matches!(wait.await, Ok(Ok(s)) if !s.success()) && started.elapsed() < Duration::from_secs(3) })
 }
 
-/// Starts or stops several containers at once; returns the first error.
-// ponytail: all at once, ignoring compose depends_on; use `docker compose up` order if that bites.
+/// Inicia ou para vários containers de uma vez; devolve o primeiro erro.
+// ponytail: todos de uma vez, ignorando o depends_on do compose; use a ordem do `docker compose up` se isso causar problema.
 pub async fn start_stop_all(d: Docker, ids: Vec<String>, start: bool) -> Result<(), Error> {
     let slow = d.with_timeout(Duration::from_secs(600));
     let results = join_all(ids.iter().map(|id| {
@@ -364,17 +371,20 @@ pub async fn start_stop_all(d: Docker, ids: Vec<String>, start: bool) -> Result<
     results.into_iter().collect()
 }
 
-// ---------- details ----------
+// ---------- detalhes ----------
 
+/// Dados da aba Detalhes: `rows` são pares campo → valor; `sections` são listas com título.
 pub struct Details {
     pub rows: Vec<(&'static str, String)>,
     pub sections: Vec<(&'static str, Vec<String>)>,
 }
 
+/// Faz o `docker inspect` do container e converte o resultado para `Details`.
 pub async fn details(d: Docker, id: String) -> Result<Details, Error> {
     Ok(details_from(d.inspect_container(&id, None).await?))
 }
 
+/// Transforma a resposta do inspect em campos legíveis, já em português.
 fn details_from(c: ContainerInspectResponse) -> Details {
     let config = c.config.unwrap_or_default();
     let host = c.host_config.unwrap_or_default();
@@ -432,7 +442,7 @@ fn details_from(c: ContainerInspectResponse) -> Details {
             "Iniciado em",
             state
                 .started_at
-                .filter(|t| !t.starts_with("0001-")) // never started
+                .filter(|t| !t.starts_with("0001-")) // nunca iniciado
                 .map(|t| format!("{} UTC", t.chars().take(19).collect::<String>().replace('T', " ")))
                 .unwrap_or_default(),
         ),
@@ -497,25 +507,25 @@ fn details_from(c: ContainerInspectResponse) -> Details {
     }
 }
 
-// ---------- events ----------
+// ---------- eventos ----------
 
-/// What the UI needs to know from the event stream.
+/// O que a interface precisa saber do stream de eventos.
 pub enum DockerEvent {
-    /// Something changed: refresh.
+    /// Algo mudou: atualizar.
     Changed,
-    /// A container died on its own with a non-zero exit code.
+    /// Um container morreu sozinho com código de saída diferente de zero.
     Crashed { id: String, name: String, exit_code: String },
-    /// A container we notified about was removed: its toast can go.
+    /// Um container sobre o qual notificamos foi removido: a notificação pode sair.
     Removed { id: String },
 }
 
-/// Follows `docker events`, reconnecting every few seconds while the engine is down.
-/// Dropping the receiver stops it.
+/// Acompanha `docker events`, reconectando a cada poucos segundos enquanto o engine está fora.
+/// Descartar o receptor o encerra.
 pub fn events() -> mpsc::UnboundedReceiver<DockerEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
     RT.spawn(async move {
         let mut detector = CrashDetector::default();
-        // Only events that change what the UI shows (exec_* and health checks fire constantly).
+        // Só eventos que mudam o que a interface mostra (exec_* e health checks disparam o tempo todo).
         let filters = HashMap::from([
             ("type", vec!["container", "image", "volume"]),
             (
@@ -553,9 +563,9 @@ pub fn events() -> mpsc::UnboundedReceiver<DockerEvent> {
     rx
 }
 
-/// Tells a crash (container exits non-zero by itself) from a requested stop.
-/// Docker emits `kill` before `die` for stop/restart/rm -f, so a `die` after a `kill` is expected.
-/// The mark lasts until that die or the next start (a graceful stop can take minutes).
+/// Distingue uma queda (o container sai com erro por conta própria) de uma parada pedida.
+/// O Docker emite `kill` antes de `die` em stop/restart/rm -f, então um `die` depois de um `kill` é esperado.
+/// A marca vale até esse die ou o próximo start (uma parada graciosa pode levar minutos).
 #[derive(Default)]
 struct CrashDetector {
     killed: HashSet<String>,
@@ -563,6 +573,8 @@ struct CrashDetector {
 }
 
 impl CrashDetector {
+    /// Processa um evento do Docker. Devolve `Some` quando há um crash a notificar
+    /// ou um container removido (para retirar a notificação).
     fn feed(&mut self, ev: &EventMessage) -> Option<DockerEvent> {
         let actor = ev.actor.as_ref()?;
         let id = actor.id.clone()?;
@@ -570,7 +582,7 @@ impl CrashDetector {
         let attr = |k: &str| attrs.and_then(|a| a.get(k)).cloned().unwrap_or_default();
         let now = ev.time.unwrap_or(0);
         match ev.action.as_deref()? {
-            // HUP/USR1/USR2/WINCH are reload signals: the process keeps running.
+            // HUP/USR1/USR2/WINCH são sinais de recarga: o processo continua rodando.
             "kill" if !matches!(attr("signal").as_str(), "1" | "10" | "12" | "28") => {
                 self.killed.insert(id);
                 None
@@ -589,7 +601,7 @@ impl CrashDetector {
                 if expected || exit_code.is_empty() || exit_code == "0" {
                     return None;
                 }
-                // A crash loop notifies once a minute, not on every restart.
+                // Um crash em loop notifica uma vez por minuto, não a cada reinício.
                 if self.notified_at.get(&id).is_some_and(|&t| now - t < 60) {
                     return None;
                 }
@@ -601,14 +613,15 @@ impl CrashDetector {
     }
 }
 
-// ---------- pull ----------
+// ---------- download ----------
 
+/// Mensagens do download de imagem: progresso (fração de 0 a 1 e texto) ou fim (sucesso ou erro).
 pub enum PullUpdate {
     Progress { fraction: f32, text: String },
     Done(Result<(), String>),
 }
 
-/// `postgres` → (`postgres`, `latest`). Without a tag the API would pull *every* tag.
+/// `postgres` → (`postgres`, `latest`). Sem tag a API baixaria *todas* as tags.
 fn split_ref(reference: &str) -> (String, String) {
     if reference.contains('@') {
         return (reference.to_string(), String::new());
@@ -623,15 +636,16 @@ fn split_ref(reference: &str) -> (String, String) {
     }
 }
 
-/// Sums per-layer progress the way `docker pull` shows it.
+/// Soma o progresso por camada do jeito que o `docker pull` mostra.
 #[derive(Default)]
 struct PullProgress {
-    /// layer id → (current bytes, total bytes, done)
+    /// id da camada → (bytes atuais, bytes totais, concluída)
     layers: HashMap<String, (i64, i64, bool)>,
     status: String,
 }
 
 impl PullProgress {
+    /// Atualiza o estado de uma camada com uma mensagem de progresso do Docker.
     fn feed(&mut self, info: &CreateImageInfo) {
         let status = info.status.clone().unwrap_or_default();
         let Some(id) = info.id.clone().filter(|_| !status.starts_with("Pulling from")) else {
@@ -648,7 +662,7 @@ impl PullProgress {
                 layer.1 = detail.and_then(|d| d.total).unwrap_or(layer.1);
             }
             "Download complete" => layer.0 = layer.1,
-            // Done only once extracted, so the bar doesn't sit at 100% during extraction.
+            // Só conta como concluída depois de extraída, para a barra não ficar em 100% durante a extração.
             "Pull complete" | "Already exists" => {
                 layer.0 = layer.1;
                 layer.2 = true;
@@ -657,11 +671,12 @@ impl PullProgress {
         }
     }
 
+    /// Resume o download em (fração de 0 a 1, texto "N/M camadas · x de y").
     fn summary(&self) -> (f32, String) {
         let (cur, total) = self.layers.values().fold((0, 0), |(c, t), l| (c + l.0, t + l.1));
         let done = self.layers.values().filter(|l| l.2).count();
         let n = self.layers.len();
-        // Average per layer, so layers that haven't started don't let the bar jump to ~100%.
+        // Média por camada, para camadas que ainda não começaram não fazerem a barra pular para ~100%.
         let fraction = if n == 0 {
             0.0
         } else {
@@ -674,7 +689,7 @@ impl PullProgress {
     }
 }
 
-/// Pulls an image, streaming progress. Dropping the receiver cancels the pull.
+/// Baixa uma imagem, enviando o progresso. Descartar o receptor cancela o download.
 pub fn pull(reference: String) -> mpsc::UnboundedReceiver<PullUpdate> {
     let (tx, rx) = mpsc::unbounded_channel();
     let docker = match client() {
@@ -711,7 +726,7 @@ pub fn pull(reference: String) -> mpsc::UnboundedReceiver<PullUpdate> {
     rx
 }
 
-/// Removes ANSI color/cursor escape sequences so logs render as plain text.
+/// Remove sequências de escape ANSI de cor/cursor para os logs aparecerem como texto simples.
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -721,7 +736,7 @@ pub fn strip_ansi(s: &str) -> String {
             continue;
         }
         match chars.next() {
-            // CSI: parameters until a final byte in @..~
+            // CSI: parâmetros até um byte final em @..~
             Some('[') => {
                 for c in chars.by_ref() {
                     if ('@'..='~').contains(&c) {
@@ -729,7 +744,7 @@ pub fn strip_ansi(s: &str) -> String {
                     }
                 }
             }
-            // OSC (titles, hyperlinks): ends with BEL or ESC \
+            // OSC (títulos, hyperlinks): termina com BEL ou ESC \
             Some(']') => {
                 while let Some(c) = chars.next() {
                     if c == '\x07' {
@@ -741,7 +756,7 @@ pub fn strip_ansi(s: &str) -> String {
                     }
                 }
             }
-            // nF escapes like ESC ( B: intermediates then one final byte
+            // escapes nF como ESC ( B: intermediários e depois um byte final
             Some(c) if (' '..='/').contains(&c) => {
                 for c in chars.by_ref() {
                     if !(' '..='/').contains(&c) {
@@ -755,6 +770,7 @@ pub fn strip_ansi(s: &str) -> String {
     out
 }
 
+/// Bytes em texto: 1536 → "1.5 KB" (a interface troca o ponto por vírgula).
 pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;
@@ -766,7 +782,7 @@ pub fn human_bytes(n: u64) -> String {
     if u == 0 { format!("{n} B") } else { format!("{v:.1} {}", UNITS[u]) }
 }
 
-/// Image ids and volume names referenced by any container.
+/// Ids de imagem e nomes de volume referenciados por algum container.
 pub fn in_use(containers: &[Container]) -> (HashSet<&str>, HashSet<&str>) {
     let images = containers.iter().map(|c| c.image_id.as_str()).collect();
     let volumes = containers.iter().flat_map(|c| c.volumes.iter().map(String::as_str)).collect();
@@ -794,7 +810,7 @@ mod tests {
         assert_eq!(take_lines(&mut buf).as_deref(), Some("one\n"));
         assert_eq!(buf, b"tw");
         assert_eq!(take_lines(&mut buf), None);
-        buf.extend_from_slice(&[b'o', 0xc3]); // first half of a UTF-8 char
+        buf.extend_from_slice(&[b'o', 0xc3]); // primeira metade de um caractere UTF-8
         assert_eq!(take_lines(&mut buf), None);
         buf.extend_from_slice(&[0xa7, b'\n']);
         assert_eq!(take_lines(&mut buf).as_deref(), Some("twoç\n"));
@@ -844,7 +860,7 @@ mod tests {
                 id: Some(id.into()),
                 attributes: Some(HashMap::from([
                     ("exitCode".to_string(), exit.to_string()),
-                    ("signal".to_string(), exit.to_string()), // kill events: reuse as signal number
+                    ("signal".to_string(), exit.to_string()), // eventos kill: reaproveita como número do sinal
                     ("name".to_string(), "web".to_string()),
                 ])),
             }),
@@ -859,22 +875,22 @@ mod tests {
         assert!(!crashed(&mut d, ev("kill", "b", "15", 100)));
         assert!(!crashed(&mut d, ev("die", "b", "143", 101)), "requested stop");
         assert!(crashed(&mut d, ev("die", "b", "137", 300)), "kill consumed; later crash notifies");
-        // docker restart: kill, die, stop, start — then the new process crashes right away.
+        // docker restart: kill, die, stop, start — e então o novo processo cai na hora.
         for (a, code) in [("kill", "15"), ("die", "143"), ("stop", ""), ("start", "")] {
             assert!(!crashed(&mut d, ev(a, "c", code, 400)));
         }
         assert!(crashed(&mut d, ev("die", "c", "1", 405)), "crash right after a restart notifies");
-        // A slow graceful stop (> 60 s) is still a requested stop.
+        // Uma parada graciosa lenta (> 60 s) continua sendo uma parada pedida.
         assert!(!crashed(&mut d, ev("kill", "e", "15", 500)));
         assert!(!crashed(&mut d, ev("die", "e", "143", 650)));
-        // A reload signal does not mark the next die as expected.
+        // Um sinal de recarga não marca o próximo die como esperado.
         assert!(!crashed(&mut d, ev("kill", "f", "1", 700)));
         assert!(crashed(&mut d, ev("die", "f", "2", 710)));
-        // Removing a notified container clears its toast.
+        // Remover um container notificado limpa a notificação dele.
         assert!(matches!(d.feed(&ev("destroy", "f", "", 720)), Some(DockerEvent::Removed { .. })));
     }
 
-    /// Talks to the real engine. Needs the `doca-a`/`doca-b` test containers:
+    /// Conversa com o engine de verdade. Precisa dos containers de teste `doca-a`/`doca-b`:
     /// `cargo test -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -895,7 +911,7 @@ mod tests {
             })
         };
 
-        // Details
+        // Detalhes
         let d = RT.block_on(run(|d| details(d, "doca-a".into()))).expect("inspect doca-a");
         let row = |k: &str| d.rows.iter().find(|(name, _)| *name == k).map(|(_, v)| v.clone()).unwrap_or_default();
         assert_eq!(row("Nome"), "doca-a");
@@ -904,9 +920,9 @@ mod tests {
         assert!(row("Iniciado em").ends_with("UTC"));
         println!("details ok: {:?}", d.rows);
 
-        // Events: a real crash, then its removal
+        // Eventos: uma queda de verdade, depois a remoção
         let mut rx = events();
-        std::thread::sleep(Duration::from_secs(2)); // let the event stream connect
+        std::thread::sleep(Duration::from_secs(2)); // deixa o stream de eventos conectar
         let _ = docker(&["rm", "-f", "doca-crash2"]);
         assert!(docker(&["run", "-d", "--name", "doca-crash2", "python:3.11-slim", "sh", "-c", "sleep 1; exit 5"]).status.success());
         assert!(
@@ -917,7 +933,7 @@ mod tests {
         assert!(wait(&mut rx, &|e| matches!(e, DockerEvent::Removed { .. })), "removed event");
         println!("events ok");
 
-        // A requested stop/start of a whole project is not a crash
+        // Parar/iniciar um projeto inteiro de propósito não é uma queda
         let ids: Vec<String> = ["doca-a", "doca-b"].iter().map(|s| s.to_string()).collect();
         RT.block_on(run({
             let ids = ids.clone();
@@ -940,7 +956,7 @@ mod tests {
         assert!(!crashed, "stop/start must not look like a crash");
         println!("project stop/start ok");
 
-        // Pull of an image that does not exist reports an error (nothing is downloaded)
+        // Baixar uma imagem que não existe dá erro (nada é baixado)
         let mut pull_rx = pull("doca-imagem-que-nao-existe-xyz:1".into());
         let done = RT.block_on(async {
             while let Some(u) = pull_rx.recv().await {

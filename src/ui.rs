@@ -13,14 +13,14 @@ pub const MONO: &str = "Consolas";
 pub const BG: u32 = 0x0d0d0f;
 pub const RAIL: u32 = 0x16161a;
 pub const CARD: u32 = 0x18181d;
-/// Header band of a card, a step lighter than its rows.
+/// Faixa de cabeçalho de um cartão, um tom mais clara que as linhas.
 pub const CARD_HEADER: u32 = 0x202027;
 pub const RAISED: u32 = 0x222228;
 pub const HOVER: u32 = 0x2a2a31;
 pub const ROW_HOVER: u32 = 0x1f1f25;
-/// Outer edges: cards and controls.
+/// Bordas externas: cartões e controles.
 pub const BORDER: u32 = 0x33333c;
-/// Lines between rows inside a card.
+/// Linhas entre as linhas de um cartão.
 pub const DIVIDER: u32 = 0x25252c;
 pub const TEXT: u32 = 0xededef;
 pub const SUBTLE: u32 = 0xa1a1aa;
@@ -40,9 +40,9 @@ pub const AMBER: u32 = 0xfcd34d;
 pub const AMBER_BG: u32 = 0x3a2a0c;
 pub const WHITE: u32 = 0xffffff;
 
-// ---------- icons ----------
+// ---------- ícones ----------
 
-/// Serves the icons below as SVG assets: `svg().path("play")` loads `icon_body("play")`.
+/// Serve os ícones abaixo como assets SVG: `svg().path("play")` carrega `icon_body("play")`.
 pub struct Assets;
 
 impl AssetSource for Assets {
@@ -62,7 +62,7 @@ impl AssetSource for Assets {
     }
 }
 
-/// Outline icons in the style of Tabler (24×24, 2px stroke).
+/// Ícones de contorno no estilo do Tabler (24×24, traço de 2px).
 fn icon_body(name: &str) -> Option<&'static str> {
     Some(match name {
         "containers" => r#"<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/>"#,
@@ -87,13 +87,14 @@ fn icon_body(name: &str) -> Option<&'static str> {
     })
 }
 
-/// An icon; svg elements don't inherit the text color, so it is passed explicitly.
+/// Um ícone; elementos svg não herdam a cor do texto, então ela é passada explicitamente.
 pub fn icon(name: &'static str, color: u32) -> Svg {
     svg().path(name).size(px(16.)).flex_none().text_color(rgb(color))
 }
 
-// ---------- tooltip ----------
+// ---------- dica (tooltip) ----------
 
+/// Balão de dica (tooltip).
 pub struct Tip(SharedString);
 
 impl Render for Tip {
@@ -112,13 +113,15 @@ impl Render for Tip {
     }
 }
 
+/// Cria a dica de um elemento: `.tooltip(tip("texto"))`.
 pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();
     move |_, cx| cx.new(|_| Tip(text.clone())).into()
 }
 
-// ---------- buttons and small parts ----------
+// ---------- botões e peças pequenas ----------
 
+/// Cor de um botão: Primary (violeta), Secondary (cinza), Success (verde), Danger (vermelho).
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tone {
     Primary,
@@ -128,7 +131,7 @@ pub enum Tone {
 }
 
 impl Tone {
-    /// (foreground, background, hover background)
+    /// (frente, fundo, fundo ao passar o mouse)
     fn colors(self) -> (u32, u32, u32) {
         match self {
             Tone::Primary => (WHITE, ACCENT, ACCENT_HOVER),
@@ -139,6 +142,7 @@ impl Tone {
     }
 }
 
+/// Botão quadrado só com ícone.
 pub fn icon_button(id: impl Into<ElementId>, name: &'static str, tone: Tone) -> Stateful<Div> {
     let (fg, bg, hover) = tone.colors();
     div()
@@ -155,6 +159,7 @@ pub fn icon_button(id: impl Into<ElementId>, name: &'static str, tone: Tone) -> 
         .child(icon(name, fg).size(px(15.)))
 }
 
+/// Botão com texto e, opcionalmente, um ícone.
 pub fn text_button(id: impl Into<ElementId>, icon_name: Option<&'static str>, label: impl Into<SharedString>, tone: Tone) -> Stateful<Div> {
     let (fg, bg, hover) = tone.colors();
     div()
@@ -183,6 +188,7 @@ pub enum Kind {
     Idle,
 }
 
+/// Etiqueta de estado (Rodando, Parado…), colorida conforme o `Kind`.
 pub fn pill(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind) -> Stateful<Div> {
     let (fg, bg) = match kind {
         Kind::Ok => (GREEN, GREEN_BG),
@@ -202,15 +208,17 @@ pub fn pill(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Kind
         .child(label.into())
 }
 
+/// Etiqueta cinza pequena (ex.: "CPU 3,2%").
 pub fn chip(text: impl Into<SharedString>) -> Div {
     div().flex_none().px_2().py(px(3.)).rounded_md().bg(rgb(RAISED)).text_color(rgb(SUBTLE)).text_size(px(11.)).child(text.into())
 }
 
+/// Cartão com borda e cantos arredondados; as linhas ficam dentro dele.
 pub fn card() -> Div {
     div().flex().flex_col().flex_none().rounded_xl().bg(rgb(CARD)).border_1().border_color(rgb(BORDER)).overflow_hidden()
 }
 
-/// Square "avatar" for a project card (initials or an icon go inside).
+/// "Avatar" quadrado de um cartão de projeto (iniciais ou um ícone ficam dentro).
 pub fn avatar() -> Div {
     div()
         .size(px(30.))
@@ -225,7 +233,7 @@ pub fn avatar() -> Div {
         .font_weight(FontWeight::SEMIBOLD)
 }
 
-/// The doca logo: a "d" made of stacked containers (same drawing as assets/doca.ico, 64-unit grid).
+/// O logo do doca: um "d" feito de containers empilhados (mesmo desenho de assets/doca.ico, grade de 64 unidades).
 pub fn logo(size: f32) -> Div {
     let k = size / 64.;
     let block = |x: f32, y: f32, w: f32, h: f32, color: u32| {
@@ -244,8 +252,8 @@ pub fn logo(size: f32) -> Div {
         .child(block(13., 41., 20., 13., ACCENT))
 }
 
-/// Bar chart of the last `slots` samples scaled to `max`: newest on the right, unused slots empty on the
-/// left. The caller sets its width; the bars share it equally.
+/// Gráfico de barras das últimas `slots` amostras na escala de `max`: a mais nova à direita, espaços sem uso vazios à
+/// esquerda. Quem chama define a largura; as barras a dividem por igual.
 pub fn spark(values: &[f32], max: f32, slots: usize, height: f32, color: u32) -> Div {
     let shown = &values[values.len().saturating_sub(slots)..];
     div()
@@ -259,7 +267,7 @@ pub fn spark(values: &[f32], max: f32, slots: usize, height: f32, color: u32) ->
         }))
 }
 
-// ---------- text helpers ----------
+// ---------- auxiliares de texto ----------
 
 /// "loja_diamaju_api" → "LD", "redis" → "RE".
 pub fn initials(name: &str) -> String {
@@ -272,18 +280,18 @@ pub fn initials(name: &str) -> String {
     s.to_uppercase()
 }
 
-/// Brazilian decimal comma: 1.25 → "1,3%".
+/// Vírgula decimal brasileira: 1.25 → "1,3%".
 pub fn percent(v: f64) -> String {
-    // + 0.0 turns -0.0 (the sum of an empty f64 iterator) into 0.0
+    // + 0.0 transforma -0.0 (a soma de um iterador f64 vazio) em 0.0
     format!("{:.1}%", v + 0.0).replace('.', ",")
 }
 
-/// Sizes with the Brazilian decimal comma: "1,2 MB".
+/// Tamanhos com vírgula decimal brasileira: "1,2 MB".
 pub fn bytes(n: u64) -> String {
     crate::docker::human_bytes(n).replace('.', ",")
 }
 
-/// Docker's human durations ("2 hours", "About a minute") → "2 h", "1 min".
+/// Durações humanas do Docker ("2 hours", "About a minute") → "2 h", "1 min".
 pub fn short_duration(s: &str) -> String {
     let s = s.trim();
     match s {
@@ -307,7 +315,7 @@ pub fn short_duration(s: &str) -> String {
     format!("{n} {unit}")
 }
 
-/// A container's state as a short pill label, its color, and a longer tooltip.
+/// O estado de um container como rótulo curto da etiqueta, sua cor e uma dica mais longa.
 pub fn status_label(state: &str, status: &str) -> (String, Kind, String) {
     // "Up 2 hours (healthy)" → "2 hours"; "Exited (1) 3 days ago" → "3 days"
     let up = || short_duration(status.trim_start_matches("Up ").split(" (").next().unwrap_or(""));
@@ -321,7 +329,7 @@ pub fn status_label(state: &str, status: &str) -> (String, Kind, String) {
         "restarting" => ("Reiniciando".into(), Kind::Warn, format!("Reiniciando após sair com código {}", code().unwrap_or(0))),
         "exited" => match code() {
             None | Some(0) => ("Parado".into(), Kind::Idle, format!("Parou há {}", ago())),
-            // 137/143: killed by SIGKILL/SIGTERM, usually a requested stop.
+            // 137/143: morto por SIGKILL/SIGTERM, normalmente uma parada pedida.
             Some(c @ (137 | 143)) => (format!("Parado · código {c}"), Kind::Idle, format!("Parado por sinal há {}", ago())),
             Some(c) => (format!("Erro · código {c}"), Kind::Bad, format!("Saiu com código {c} há {}", ago())),
         },
