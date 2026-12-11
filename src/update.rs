@@ -11,17 +11,7 @@ pub struct Update {
 
 /// A última release, se for mais nova que esta versão. Bloqueia (curl, até 10 s): chame de uma thread em segundo plano.
 pub fn check() -> Option<Update> {
-    use std::os::windows::process::CommandExt;
-    if LATEST_RELEASE_API.is_empty() {
-        return None;
-    }
-    // O curl.exe vem com o Windows 10+, então não é preciso uma dependência de cliente HTTP.
-    let out = std::process::Command::new("curl.exe")
-        .args(["-sSL", "--max-time", "10", "-H", "User-Agent: doca", "-H", "Accept: application/vnd.github+json", LATEST_RELEASE_API])
-        .creation_flags(0x0800_0000)
-        .output()
-        .ok()?;
-    parse(&String::from_utf8_lossy(&out.stdout), env!("CARGO_PKG_VERSION"))
+    parse(&crate::net::get(LATEST_RELEASE_API)?, env!("CARGO_PKG_VERSION"))
 }
 
 /// Lê a resposta do GitHub. Devolve `Some` só se a versão for mais nova que `current`.

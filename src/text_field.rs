@@ -36,6 +36,13 @@ impl TextField {
         Self { text: String::new(), selected: false, placeholder: placeholder.into(), icon, focus: cx.focus_handle() }
     }
 
+    /// Troca o texto inteiro (ex.: ao escolher uma sugestão).
+    pub fn set(&mut self, text: String, cx: &mut Context<Self>) {
+        self.text = text;
+        self.selected = false;
+        cx.notify();
+    }
+
     /// Apaga o texto.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.text.clear();

@@ -8,8 +8,12 @@
 //! - `text_field.rs`: o campo de texto (busca e "baixar imagem").
 //! - `tray.rs`: o ícone na bandeja do Windows.
 //! - `update.rs`: o aviso de nova versão (consulta as releases do GitHub).
+//! - `hub.rs`: sugestões de imagens e tags do Docker Hub para o campo de baixar imagem.
+//! - `net.rs`: o GET de internet usado por `update.rs` e `hub.rs`.
 
 mod docker;
+mod hub;
+mod net;
 mod text_field;
 mod tray;
 mod ui;
@@ -69,6 +73,14 @@ enum PanelTab {
     Details,
 }
 
+/// Sugestões do Docker Hub mostradas abaixo do campo de baixar imagem.
+struct Suggest {
+    /// Texto do campo para o qual estas sugestões valem.
+    for_text: String,
+    items: Vec<hub::Hit>,
+    loading: bool,
+}
+
 /// Download de imagem em andamento (vira a barra de progresso da aba Imagens).
 struct Pull {
     image: String,
@@ -115,6 +127,8 @@ struct Doca {
     _details_task: Option<Task<()>>,
 
     pull_field: Entity<TextField>,
+    suggest: Option<Suggest>,
+    _suggest_task: Option<Task<()>>,
     pulling: Option<Pull>,
     _pull_task: Option<Task<()>>,
 
@@ -214,7 +228,11 @@ impl Doca {
         let search = cx.new(|cx| TextField::new("Buscar por nome, imagem ou projeto", Some("search"), cx));
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         let pull_field = cx.new(|cx| TextField::new("Baixar imagem, ex: postgres:16", Some("download"), cx));
-        cx.observe(&pull_field, |_, _, cx| cx.notify()).detach();
+        cx.observe(&pull_field, |this, _, cx| {
+            this.pull_text_changed(cx);
+            cx.notify();
+        })
+        .detach();
         cx.subscribe(&pull_field, |this, _, _: &Submit, cx| this.start_pull(cx)).detach();
 
         Self {
@@ -242,6 +260,8 @@ impl Doca {
             details: None,
             _details_task: None,
             pull_field,
+            suggest: None,
+            _suggest_task: None,
             pulling: None,
             _pull_task: None,
             history: HashMap::new(),
@@ -430,6 +450,45 @@ impl Doca {
     }
 
     // ---------- download ----------
+
+    /// O texto do campo mudou: busca sugestões no Docker Hub (nomes, ou tags depois do ":").
+    fn pull_text_changed(&mut self, cx: &mut Context<Self>) {
+        let text = self.pull_field.read(cx).text.trim().to_string();
+        if self.suggest.as_ref().is_some_and(|s| s.for_text == text) {
+            return; // mudança que nós mesmos fizemos ao escolher uma sugestão
+        }
+        self._suggest_task = None; // cancela a espera da busca anterior
+        if text.is_empty() || self.pulling.is_some() {
+            self.suggest = None;
+            return;
+        }
+        // Mantém as sugestões antigas na tela enquanto as novas chegam, para a lista não piscar.
+        let items = self.suggest.take().map(|s| s.items).unwrap_or_default();
+        self.suggest = Some(Suggest { for_text: text.clone(), items, loading: true });
+        self._suggest_task = Some(cx.spawn(async move |this, cx| {
+            // Espera o usuário parar de digitar antes de consultar a rede.
+            cx.background_executor().timer(Duration::from_millis(350)).await;
+            let query = text.clone();
+            let found = cx.background_executor().spawn(async move { hub::suggest(&query) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(s) = this.suggest.as_mut().filter(|s| s.for_text == text) {
+                    s.items = found;
+                    s.loading = false;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// Clique numa sugestão: escolher um nome põe "nome:" no campo (o que abre a lista de tags dele);
+    /// escolher uma tag completa o campo e fecha a lista.
+    fn pick_suggestion(&mut self, fill: String, cx: &mut Context<Self>) {
+        self._suggest_task = None;
+        if !fill.ends_with(':') {
+            self.suggest = Some(Suggest { for_text: fill.clone(), items: vec![], loading: false });
+        }
+        self.pull_field.update(cx, |f, cx| f.set(fill, cx));
+    }
 
     /// Baixa a imagem digitada no campo, atualizando a barra de progresso. Ao terminar, recarrega a lista.
     fn start_pull(&mut self, cx: &mut Context<Self>) {
@@ -641,6 +700,7 @@ impl Doca {
                     .children(right),
             )
             .children(below)
+            .children(self.suggestions(cx))
             .children(self.pull_progress())
     }
 
@@ -656,6 +716,47 @@ impl Doca {
             .child(item("f-all", "Todos", Filter::All, cx))
             .child(item("f-running", "Rodando", Filter::Running, cx))
             .child(item("f-stopped", "Parados", Filter::Stopped, cx))
+    }
+
+    /// Lista de sugestões do Docker Hub, logo abaixo do campo de baixar imagem.
+    fn suggestions(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let s = self.suggest.as_ref().filter(|_| self.tab == Tab::Images && self.pulling.is_none())?;
+        if s.items.is_empty() && !s.loading {
+            return None;
+        }
+        let rows: Vec<Stateful<Div>> = s
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, hit)| {
+                let fill = hit.fill.clone();
+                div()
+                    .id(SharedString::from(format!("sug-{i}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1p5()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(HOVER)))
+                    .child(div().flex_1().min_w_0().truncate().child(hit.title.clone()))
+                    .when(hit.official, |d| d.child(pill(SharedString::from(format!("official-{i}")), "oficial", Kind::Ok)))
+                    .child(div().flex_none().text_size(px(11.)).text_color(rgb(MUTED)).child(hit.note.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_suggestion(fill.clone(), cx)))
+            })
+            .collect();
+        Some(
+            card().child(
+                div()
+                    .id("suggestions")
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .py_1()
+                    .text_size(px(12.))
+                    .children(rows)
+                    .when(s.items.is_empty(), |d| d.child(div().px_3().py_1p5().text_color(rgb(MUTED)).child("Buscando no Docker Hub…"))),
+            ),
+        )
     }
 
     /// Barra de progresso do download de imagem (só aparece na aba Imagens).
@@ -1449,6 +1550,12 @@ fn explain_error(e: &str) -> (&'static str, Option<String>) {
             Some(format!("{which} já está ocupada por outro programa ou container. Pare quem a usa ou mude a porta publicada.")),
         );
     }
+    if lower.contains("manifest unknown") || lower.contains("pull access denied") || (lower.contains("not found") && lower.contains("manifest")) {
+        return (
+            "Imagem ou tag não encontrada",
+            Some("Confira o nome e a tag. No campo de baixar, digite `imagem:` para ver as tags que existem.".into()),
+        );
+    }
     if lower.contains("no such container") {
         return ("Container não encontrado", Some("Ele provavelmente já foi removido.".into()));
     }
@@ -1606,5 +1713,7 @@ mod tests {
         assert_eq!(title, "Porta em uso");
         assert!(hint.unwrap().contains("3306"));
         assert!(explain_error("boom").1.is_none());
+        let (title, _) = explain_error("Não consegui baixar x: manifest for postgres:99 not found: manifest unknown");
+        assert_eq!(title, "Imagem ou tag não encontrada");
     }
 }

@@ -9,7 +9,7 @@ O doca **não substitui o Docker**: ele conversa com o engine que já está inst
 - **Containers**: lista agrupada por projeto compose, com busca e filtro (Todos / Rodando / Parados). Iniciar, parar, reiniciar, retomar (se pausado), remover, abrir um terminal (console com `docker exec`) e abrir `localhost:porta` com um clique. Botões "Iniciar tudo" e "Parar tudo" por projeto.
 - **Uso em tempo real**: CPU e memória de cada container, com minigráfico na linha e gráficos dos últimos 6 minutos no painel de detalhes.
 - **Logs** ao vivo (com as cores ANSI removidas e botão de copiar) e **Detalhes** do container (estado, portas, volumes, comando…).
-- **Imagens**: listar, baixar (com barra de progresso), remover e limpar as sem tag.
+- **Imagens**: listar, baixar (com barra de progresso), remover e limpar as sem tag. Ao digitar no campo de baixar, o doca **sugere imagens do Docker Hub** (oficiais primeiro) e, depois do `:`, **lista as tags disponíveis** com o tamanho de cada uma. Outros registries seguem funcionando digitando o nome completo.
 - **Volumes**: listar e remover, indicando quais estão em uso.
 - **Notificações** do Windows quando um container cai com erro. Clicar na notificação abre os logs dele.
 - **Inicia o Docker junto**: se o Docker estiver desligado ao abrir o doca, ele o liga (sem abrir a janela do Docker Desktop). Também há um botão para **parar o Docker** e liberar memória.
@@ -72,6 +72,8 @@ Quem já usa o doca verá o aviso na próxima vez que abrir. O botão **Baixar**
 | `src/text_field.rs` | Campo de texto de uma linha (busca e "baixar imagem"). |
 | `src/tray.rs` | Ícone na bandeja via API do Windows (o gpui não tem). |
 | `src/update.rs` | Verificação de nova versão. |
+| `src/hub.rs` | Sugestões de imagens e tags do Docker Hub. |
+| `src/net.rs` | GET de internet (via `curl.exe`) usado pelo aviso de versão e pelas sugestões. |
 | `assets/` | Fonte Inter, logo e ícone do executável. |
 | `installer/` | Script do Inno Setup e `build.ps1`. |
 
