@@ -1474,7 +1474,8 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         let window = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // Opens maximized; `bounds` is the size the window returns to when un-maximized.
+                window_bounds: Some(WindowBounds::Maximized(bounds)),
                 titlebar: Some(TitlebarOptions { title: Some("doca".into()), ..Default::default() }),
                 focus: !offscreen,
                 ..Default::default()

@@ -27,7 +27,15 @@ fn parse(json: &str, current: &str) -> Option<Update> {
     let release: serde_json::Value = serde_json::from_str(json).ok()?;
     let tag = release["tag_name"].as_str()?;
     let version = tag.trim_start_matches('v');
-    newer(version, current).then(|| Update { version: version.into(), page: release["html_url"].as_str().unwrap_or_default().into() })
+    // Straight to the installer download when one is attached; the release page otherwise.
+    let installer = release["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["name"].as_str().is_some_and(|n| n.ends_with(".exe")))
+        .and_then(|a| a["browser_download_url"].as_str());
+    let page = installer.or(release["html_url"].as_str()).unwrap_or_default();
+    newer(version, current).then(|| Update { version: version.into(), page: page.into() })
 }
 
 /// "0.10.0" > "0.9.2": compares the dotted numbers, not the text.
@@ -54,6 +62,10 @@ mod tests {
         let up = parse(json, "0.1.0").unwrap();
         assert_eq!((up.version.as_str(), up.page.as_str()), ("0.2.0", "https://example.test/r/v0.2.0"));
         assert!(parse(json, "0.2.0").is_none());
+        let with_installer = r#"{"tag_name":"v0.2.0","html_url":"https://example.test/r","assets":[
+            {"name":"notes.txt","browser_download_url":"https://example.test/notes.txt"},
+            {"name":"doca-setup-0.2.0.exe","browser_download_url":"https://example.test/doca-setup-0.2.0.exe"}]}"#;
+        assert_eq!(parse(with_installer, "0.1.0").unwrap().page, "https://example.test/doca-setup-0.2.0.exe");
         assert!(parse("not json", "0.1.0").is_none());
     }
 }
