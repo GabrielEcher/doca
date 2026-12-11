@@ -9,8 +9,8 @@ use std::sync::{
 use tokio::sync::mpsc::UnboundedSender;
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
         UI::{Shell::*, WindowsAndMessaging::*},
     },
     core::{PCWSTR, w},
@@ -23,6 +23,8 @@ pub enum Event {
 }
 
 const WM_TRAY: u32 = WM_APP + 1;
+/// Pedido de outra cópia do doca (aberta depois) para esta mostrar a janela.
+const WM_SHOW: u32 = WM_APP + 2;
 const ID_OPEN: usize = 1;
 const ID_QUIT: usize = 2;
 const ID_QUIT_STOP: usize = 3;
@@ -33,6 +35,26 @@ static MAIN: AtomicIsize = AtomicIsize::new(0);
 static TRAY: AtomicIsize = AtomicIsize::new(0);
 /// O Explorer envia isto quando reinicia; o ícone precisa ser adicionado de novo.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+/// Garante uma única cópia do doca. Devolve true se já existe outra rodando (possivelmente escondida na
+/// bandeja): nesse caso pede a ela que mostre a janela e quem chamou deve encerrar.
+pub fn already_running() -> bool {
+    unsafe {
+        // O handle fica aberto até o processo acabar: é ele que "segura" o nome do mutex.
+        let _ = CreateMutexW(None, false, w!("Local\\doca.single-instance"));
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return false;
+        }
+        // Deixa a cópia existente trazer a janela para frente (o Windows só permite isso a quem recebeu o foco).
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let mut previous = None;
+        while let Ok(other) = FindWindowExW(Some(HWND_MESSAGE), previous, w!("doca_tray"), None) {
+            let _ = PostMessageW(Some(other), WM_SHOW, WPARAM(0), LPARAM(0));
+            previous = Some(other);
+        }
+        true
+    }
+}
 
 /// Inicia o ícone da bandeja numa thread própria. As escolhas do menu chegam pelo canal `events`.
 pub fn start(events: UnboundedSender<Event>) {
@@ -136,6 +158,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 WM_RBUTTONUP => unsafe { menu(hwnd) },
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_SHOW => {
+            show_main_window();
             LRESULT(0)
         }
         // Um "por favor, feche" educado enviado à janela da bandeja (pelo shell ou por um script de teste).

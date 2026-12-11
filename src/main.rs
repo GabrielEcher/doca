@@ -1631,6 +1631,12 @@ fn ago(unix: i64) -> String {
 /// Ponto de entrada: carrega a fonte, abre a janela maximizada, liga o ícone da bandeja
 /// e as notificações, e entrega o controle ao gpui.
 fn main() {
+    // Uma única cópia: abrir o doca de novo só traz a janela da que já roda (talvez escondida na bandeja).
+    // Os scripts de teste (DOCA_OFFSCREEN) não disputam com o doca do usuário, salvo com DOCA_SINGLE.
+    let testing = std::env::var_os("DOCA_OFFSCREEN").is_some() && std::env::var_os("DOCA_SINGLE").is_none();
+    if !testing && tray::already_running() {
+        return;
+    }
     application().with_assets(ui::Assets).run(|cx: &mut App| {
         if let Err(e) = cx.text_system().add_fonts(vec![Cow::Borrowed(include_bytes!("../assets/InterVariable.ttf"))]) {
             eprintln!("doca: fonte Inter não carregou ({e}); usando a fonte padrão");

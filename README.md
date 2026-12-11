@@ -13,7 +13,7 @@ O doca **não substitui o Docker**: ele conversa com o engine que já está inst
 - **Volumes**: listar e remover, indicando quais estão em uso.
 - **Notificações** do Windows quando um container cai com erro. Clicar na notificação abre os logs dele.
 - **Inicia o Docker junto**: se o Docker estiver desligado ao abrir o doca, ele o liga (sem abrir a janela do Docker Desktop). Também há um botão para **parar o Docker** e liberar memória.
-- **Ícone na bandeja**: fechar a janela (X) só a esconde; o doca continua vigiando o Docker. Clique no ícone para abrir; botão direito para *Sair* ou *Sair e parar o Docker*.
+- **Ícone na bandeja**: fechar a janela (X) só a esconde; o doca continua vigiando o Docker. Abrir o doca de novo não cria outra cópia: ele só traz a janela da que já está rodando. Clique no ícone para abrir; botão direito para *Sair* ou *Sair e parar o Docker*.
 - **Erros legíveis**: um diálogo mostra a mensagem completa (com botão de copiar) e explica os casos comuns, como porta já em uso.
 - **Aviso de nova versão**: ao abrir, confere as releases do GitHub e avisa se houver uma mais nova.
 
